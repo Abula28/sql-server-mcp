@@ -57,6 +57,57 @@ and `tests/SqlServer.ReadOnly.Mcp.Tests/ToolSupportGatingTests.cs` cover this di
 `ToolInventoryTests.EveryToolTypeClass_DependsOnThePermissionGate` guards against a future
 tool class being added without the dependency.
 
+## Configurable permission policy: Strict vs. MetadataOnly
+
+`PermissionGate` always runs `PermissionValidator` first — nothing changes that. What changed
+is what happens when validation finds an elevated permission. Each environment has its own
+`PermissionPolicy` setting, `"Strict"` or `"MetadataOnly"`, resolved once from configuration at
+startup (`EnvironmentRegistry`) and never changed automatically afterward — there is no code
+path anywhere in this project that moves an environment from `Strict` to `MetadataOnly`, or
+back, at runtime.
+
+- **Strict** (default, recommended). Any detected elevated permission — or any failure to
+  complete the inspection at all — blocks access. This is the server's original behavior.
+- **MetadataOnly**. Intended only for an account a tech lead/DBA has explicitly approved for
+  AI-assisted development *knowing* it holds elevated permissions (e.g. `db_owner`). A detected
+  elevated permission is downgraded to a loud, un-suppressed warning instead of a rejection. A
+  **failed inspection is still rejected, identically to Strict** — MetadataOnly only changes how
+  a *successfully completed* check's findings are handled, never what happens when the check
+  itself couldn't run.
+
+Both policies are enforced through the same single function, `PermissionPolicyDecision.Evaluate`
+(`SqlServer.ReadOnly.Core/Security/SecurityAbstractions.cs`) — `PermissionGate` (enforcement)
+and `ConnectionDiagnosticsService`/`check_connection` (reporting) both call it, so they can
+never disagree about whether access is permitted. That function also rejects any policy value
+outside the defined `Strict`/`MetadataOnly` enum (e.g. an undefined numeric value that somehow
+bypassed `PermissionPolicyParser`), so there is no code path where an unrecognized policy value
+is treated as equivalent to either defined one.
+
+**What MetadataOnly does NOT do.** It never adds a new tool, a new SQL statement, or a new way
+to reach the database. Every tool still executes only this server's own fixed, reviewed,
+parameterized metadata queries via `CommandType.Text` — see "Mandatory permission gate" above
+and "What this server will never do" below. MetadataOnly changes a *reporting and gating*
+decision about an out-of-band fact (what the configured principal is capable of outside this
+server), not this server's own executable surface.
+
+**What MetadataOnly does NOT mean.** It does not make the underlying SQL Server principal
+read-only. A `db_owner` account used under `MetadataOnly` can still `INSERT`/`UPDATE`/`DELETE`/
+`DROP` through *any other client* using the same credential — a `sqlcmd` session, SSMS, a
+different application — because none of that is mediated by this server at all. The read-only
+guarantee under `MetadataOnly` is **application-enforced by this MCP server's own interface
+only**, not database-enforced. A separate shell process using the same credentials is outside
+this server's security boundary entirely. A dedicated, least-privilege database account remains
+the strongest deployment option; `MetadataOnly` exists for the narrower case where that isn't
+available yet and an administrator has made an explicit, informed, documented exception.
+
+**Invalid configuration fails loud, not quiet.** A `PermissionPolicy` value that isn't exactly
+`"Strict"` or `"MetadataOnly"` (case-insensitive) throws `InvalidPermissionPolicyConfigurationException`
+from `EnvironmentRegistry`'s constructor — the server refuses to start rather than silently
+treating the misconfigured environment as absent. This is deliberately stricter than how this
+registry handles other malformed fields (a blank server/database name simply drops that
+environment); a typo in this specific field is a security-relevant configuration error, not a
+"this environment isn't set up yet" case.
+
 ## Configurable TLS settings — secure by default, explicit to change
 
 Each environment has three independent TLS settings: `Encrypt` (default `true`),

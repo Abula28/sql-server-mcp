@@ -99,3 +99,21 @@ permissions). It is not an exhaustive enumeration of every way a principal could
 over-privileged (e.g. object-level `CONTROL` grants on a specific schema are not individually
 enumerated). Treat it as a safety net that fails closed on the cases it does check, not as a
 substitute for DBA review of `scripts/dba-setup-template.sql`'s verification queries.
+
+This is also why `check_connection`'s `NoElevatedPermissionsDetected` field is named around
+what was *detected*, not around "read-only" or "least privilege": a `true` value means this
+server's specific, fixed checks found nothing, never a comprehensive guarantee that the
+principal is incapable of writing. Under the `MetadataOnly` policy (see
+`docs/SECURITY.md` "Configurable permission policy") this distinction matters even more,
+since access is permitted there precisely in the case where elevation WAS detected — the field
+name is chosen so that outcome can never be misread as a least-privilege pass.
+
+## Permission policy (`Strict` / `MetadataOnly`)
+
+The policy decision (`PermissionPolicyDecision.Evaluate`) only changes what happens with a
+finding this fixed inspection already produced — it cannot detect anything `PermissionValidator`
+itself wouldn't have found under `Strict` either. If a future way for a principal to hold write
+access exists that the current role/permission checks don't cover, `MetadataOnly` offers no
+additional protection against it beyond what `Strict` already would have missed. The real
+safety boundary for `MetadataOnly` is architectural (this server only ever issues its own fixed
+metadata queries), not the permission inspection.

@@ -148,6 +148,26 @@ environment:
 **Run this utility yourself, interactively, in your own terminal.** Do not ask Claude Code to
 run it or to supply the password.
 
+### Approving an elevated developer account (`PermissionPolicy: "MetadataOnly"`)
+
+Every environment defaults to `"PermissionPolicy": "Strict"` — leave it alone unless you have
+a specific reason not to. The only reason to change it is an existing developer account that
+already holds elevated permissions (e.g. `db_owner`) which a tech lead and DBA have explicitly
+approved for AI-assisted development, and that you don't want to (or can't yet) replace with a
+dedicated least-privilege account. In that case, set in `appsettings.json` (or
+`appsettings.Local.json`) for that specific environment only:
+
+```json
+"PermissionPolicy": "MetadataOnly"
+```
+
+Read `docs/SECURITY.md` "Configurable permission policy" before doing this — it does **not**
+make the underlying SQL Server account read-only; it only changes how this server reports and
+gates on elevated permissions it detects for *its own* tool calls. Any other process using the
+same credential (a `sqlcmd` session, SSMS, your own shell) is unaffected and outside this
+server's security boundary entirely. An unrecognized value in this field (a typo) makes the
+server refuse to start, rather than silently running with a default.
+
 ## 5. Register the MCP server in an existing Claude Code project
 
 From the root of the *other* project, register the server with **`--scope local`** (also the
@@ -209,6 +229,18 @@ call, success or failure — never silently.
 
 If `Code` is `PermissionValidationFailure`, stop and show the DBA the findings in `Summary`
 before doing anything else with that environment.
+
+The result also reports the permission policy actually in effect: `ConfiguredPermissionPolicy`
+(`"Strict"` or `"MetadataOnly"`), `PermissionInspectionSucceeded` (whether the check itself
+could run at all), `NoElevatedPermissionsDetected` (whether the fixed set of checks found
+nothing — see `docs/LIMITATIONS.md` for why this is deliberately not called "read-only" or
+"least-privilege"), and `MetadataAccessPermitted` (whether the configured policy allows access
+given what was found). Under `MetadataOnly` with an elevated principal, `Succeeded: true` and
+`MetadataAccessPermitted: true` can both be true while `NoElevatedPermissionsDetected: false` —
+that combination means "access is permitted under the policy you explicitly configured," never
+"this principal passed strict least-privilege validation." In that exact case,
+`SecurityWarnings` will always contain the sentence starting "MetadataOnly policy is active." —
+never suppressed, every single call.
 
 ## 8. Test individual metadata tools
 
