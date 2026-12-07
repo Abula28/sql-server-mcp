@@ -19,16 +19,16 @@ namespace SqlServer.ReadOnly.Infrastructure.Tests;
 /// </summary>
 public class ConnectionDiagnosticsServiceTests
 {
-    private static EnvironmentProfile DevProfile()
-        => new(SqlEnvironment.Dev, "synthetic-test-server", "synthetic-test-db", true, null);
+    private static EnvironmentProfile DevProfile(bool encrypt = true, bool trustServerCertificate = false, string? hostNameInCertificate = null)
+        => new(SqlEnvironment.Dev, "synthetic-test-server", "synthetic-test-db", true, null, encrypt, trustServerCertificate, hostNameInCertificate);
 
     private static (Mock<IEnvironmentRegistry> Registry, Mock<ISqlConnectionFactory> Factory, Mock<IPermissionValidator> Validator, ConnectionDiagnosticsService Service)
-        BuildHarness()
+        BuildHarness(EnvironmentProfile? profileOverride = null)
     {
         var registry = new Mock<IEnvironmentRegistry>();
         var factory = new Mock<ISqlConnectionFactory>();
         var validator = new Mock<IPermissionValidator>();
-        var profile = DevProfile();
+        var profile = profileOverride ?? DevProfile();
         registry.Setup(r => r.TryGetProfile(SqlEnvironment.Dev, out profile)).Returns(true);
 
         var service = new ConnectionDiagnosticsService(registry.Object, factory.Object, validator.Object);
@@ -148,6 +148,118 @@ public class ConnectionDiagnosticsServiceTests
         Assert.Equal(6, result.StagesReached.Count);
         Assert.DoesNotContain(ConnectionStage.PermissionValidation, result.StagesReached);
         Assert.Contains("db_owner", result.Summary);
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_SecureDefaults_Success_ReportsNoWarningsAndVerifiedTrue()
+    {
+        var (_, factory, validator, service) = BuildHarness(DevProfile(encrypt: true, trustServerCertificate: false));
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new SqlConnection());
+        validator.Setup(v => v.ValidateAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new PermissionValidationResult(true, []));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Empty(result.SecurityWarnings);
+        Assert.Equal(true, result.ConfiguredEncrypt);
+        Assert.Equal(false, result.ConfiguredTrustServerCertificate);
+        Assert.True(result.EncryptionVerified);
+        Assert.True(result.CertificateValidationVerified);
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_EncryptFalse_Success_ReportsWarningAndEncryptionNotVerified()
+    {
+        var (_, factory, validator, service) = BuildHarness(DevProfile(encrypt: false));
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new SqlConnection());
+        validator.Setup(v => v.ValidateAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new PermissionValidationResult(true, []));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(false, result.ConfiguredEncrypt);
+        Assert.False(result.EncryptionVerified);
+        Assert.Single(result.SecurityWarnings);
+        Assert.Contains("Encrypt=false", result.SecurityWarnings[0]);
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_TrustServerCertificateTrue_Success_ReportsWarningAndCertificateNotVerified()
+    {
+        var (_, factory, validator, service) = BuildHarness(DevProfile(trustServerCertificate: true));
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new SqlConnection());
+        validator.Setup(v => v.ValidateAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new PermissionValidationResult(true, []));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(true, result.ConfiguredTrustServerCertificate);
+        Assert.False(result.CertificateValidationVerified);
+        Assert.Single(result.SecurityWarnings);
+        Assert.Contains("TrustServerCertificate=true", result.SecurityWarnings[0]);
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_BothEncryptFalseAndTrustServerCertificateTrue_Success_ReportsBothWarnings()
+    {
+        var (_, factory, validator, service) = BuildHarness(DevProfile(encrypt: false, trustServerCertificate: true));
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new SqlConnection());
+        validator.Setup(v => v.ValidateAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new PermissionValidationResult(true, []));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.Equal(2, result.SecurityWarnings.Count);
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_HostNameInCertificateConfigured_ReportedButNoWarning()
+    {
+        var (_, factory, validator, service) = BuildHarness(DevProfile(hostNameInCertificate: "alias.internal.example"));
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new SqlConnection());
+        validator.Setup(v => v.ValidateAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new PermissionValidationResult(true, []));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.Equal("alias.internal.example", result.ConfiguredHostNameInCertificate);
+        // HostNameInCertificate is the SECURE fix for a hostname mismatch — still fully
+        // validated, just against a different name — so configuring it alone must never
+        // itself produce a security warning.
+        Assert.Empty(result.SecurityWarnings);
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_TrustServerCertificateTrue_ButConnectionFails_StillReportsWarning_ButNotVerified()
+    {
+        var (_, factory, _, service) = BuildHarness(DevProfile(trustServerCertificate: true));
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("wrapper", new SocketException((int)SocketError.HostNotFound)));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(true, result.ConfiguredTrustServerCertificate);
+        Assert.Single(result.SecurityWarnings);
+        Assert.False(result.CertificateValidationVerified);
+        Assert.False(result.EncryptionVerified);
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_InvalidConfiguration_ReportsNoConfiguredTlsValues_NotFalseDefaults()
+    {
+        var registry = new Mock<IEnvironmentRegistry>();
+        var factory = new Mock<ISqlConnectionFactory>();
+        var validator = new Mock<IPermissionValidator>();
+        registry.Setup(r => r.TryGetProfile(SqlEnvironment.Preprod, out It.Ref<EnvironmentProfile>.IsAny)).Returns(false);
+        var service = new ConnectionDiagnosticsService(registry.Object, factory.Object, validator.Object);
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Preprod, CancellationToken.None);
+
+        // Null, not false/true — there is no profile at all to report TLS configuration
+        // from, so this must not be conflated with "configured and verified false".
+        Assert.Null(result.ConfiguredEncrypt);
+        Assert.Null(result.ConfiguredTrustServerCertificate);
+        Assert.Null(result.ConfiguredHostNameInCertificate);
+        Assert.Empty(result.SecurityWarnings);
     }
 
     [Fact]

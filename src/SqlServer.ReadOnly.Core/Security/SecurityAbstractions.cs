@@ -40,13 +40,23 @@ public sealed class CredentialStoreAccessException(int win32Error)
 /// Administrator-controlled, allowlisted connection target for one environment. These values
 /// come only from the server's own configuration file — never from MCP caller input — so a
 /// caller can never redirect the server at an arbitrary host or database.
+///
+/// <see cref="Encrypt"/> and <see cref="TrustServerCertificate"/> default to the secure
+/// position (encrypted, validated) everywhere a profile is constructed from config binding —
+/// see <see cref="SqlServer.ReadOnly.Infrastructure.Configuration.EnvironmentConfig"/>. Nothing
+/// in this codebase ever flips either of them to a less secure value automatically (e.g. as a
+/// fallback after a failed connection); the only way either becomes non-default is an explicit,
+/// administrator-authored entry in appsettings.json or appsettings.Local.json.
 /// </summary>
 public sealed record EnvironmentProfile(
     SqlEnvironment Environment,
     string ServerName,
     string DatabaseName,
     bool UseIntegratedAuth,
-    string? CredentialKey);
+    string? CredentialKey,
+    bool Encrypt,
+    bool TrustServerCertificate,
+    string? HostNameInCertificate);
 
 /// <summary>
 /// Validates that the configured database principal has only the narrow, read-only

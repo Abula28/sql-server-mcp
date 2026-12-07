@@ -42,7 +42,10 @@ public sealed class EnvironmentRegistry : IEnvironmentRegistry
                 config.ServerName.Trim(),
                 config.DatabaseName.Trim(),
                 config.UseIntegratedAuth,
-                config.CredentialKey?.Trim());
+                config.CredentialKey?.Trim(),
+                config.Encrypt,
+                config.TrustServerCertificate,
+                string.IsNullOrWhiteSpace(config.HostNameInCertificate) ? null : config.HostNameInCertificate.Trim());
         }
     }
 

@@ -10,8 +10,9 @@ namespace SqlServer.ReadOnly.Infrastructure.Diagnostics;
 /// connection (which itself resolves credentials, connects over the network, performs the TLS
 /// handshake, and attempts SQL login/database access — all inside one
 /// ISqlConnectionFactory.OpenAsync call), then validate permissions. Classifies exactly where
-/// and why a failure happened using <see cref="ConnectionFailureClassifier"/>, and reports
-/// which stages were reached versus never attempted.
+/// and why a failure happened using <see cref="ConnectionFailureClassifier"/>, reports which
+/// stages were reached versus never attempted, and separately reports configured vs. verified
+/// TLS properties plus any explicit security warnings implied by the configuration.
 /// </summary>
 public sealed class ConnectionDiagnosticsService(
     IEnvironmentRegistry registry,
@@ -33,10 +34,11 @@ public sealed class ConnectionDiagnosticsService(
     {
         // Stage 1: configuration resolution. Checked explicitly (rather than relying solely on
         // the exception OpenAsync would throw) so a missing/malformed environment is reported
-        // before any connection attempt — there is nothing further to diagnose once this fails.
-        if (!registry.TryGetProfile(environment, out _))
+        // before any connection attempt — there is nothing further to diagnose once this fails,
+        // and there is no profile to report TLS configuration from at all.
+        if (!registry.TryGetProfile(environment, out var profile))
         {
-            return Failure(ConnectionDiagnosticCode.InvalidConfiguration, ConnectionStage.ConfigurationResolution, null);
+            return Failure(ConnectionDiagnosticCode.InvalidConfiguration, ConnectionStage.ConfigurationResolution, null, null);
         }
 
         try
@@ -51,13 +53,15 @@ public sealed class ConnectionDiagnosticsService(
         {
             var signal = ConnectionFailureClassifier.ExtractSignal(ex);
             var (code, stage) = ConnectionFailureClassifier.ClassifyFromSignal(signal);
-            return Failure(code, stage, signal.SqlErrorNumber);
+            return Failure(code, stage, signal.SqlErrorNumber, profile);
         }
 
         // Connection, TLS, SQL login, and database access all succeeded. Stage 7: permission
         // validation — the live, uncached check (this service IS check_connection's live
         // check; nothing here reads from IPermissionGate's cache).
         var permissionResult = await permissionValidator.ValidateAsync(environment, cancellationToken).ConfigureAwait(false);
+        var warnings = TlsSecurityWarnings.For(profile.Encrypt, profile.TrustServerCertificate);
+
         if (!permissionResult.IsValid)
         {
             return new ConnectionDiagnosticResult(
@@ -68,7 +72,16 @@ public sealed class ConnectionDiagnosticsService(
                 Summary: $"Permission validation failed: {string.Join("; ", permissionResult.Findings)}",
                 Troubleshooting: ConnectionFailureClassifier.Troubleshooting(ConnectionDiagnosticCode.PermissionValidationFailure),
                 StagesReached: AllStages[..^1],
-                StagesNotReached: []);
+                StagesNotReached: [],
+                ConfiguredEncrypt: profile.Encrypt,
+                ConfiguredTrustServerCertificate: profile.TrustServerCertificate,
+                ConfiguredHostNameInCertificate: profile.HostNameInCertificate,
+                // The connection itself succeeded (that's how we got here), so encryption and
+                // certificate handling already happened exactly as configured — permission
+                // validation failing afterward doesn't retroactively change that.
+                EncryptionVerified: profile.Encrypt,
+                CertificateValidationVerified: !profile.TrustServerCertificate,
+                SecurityWarnings: warnings);
         }
 
         return new ConnectionDiagnosticResult(
@@ -79,15 +92,25 @@ public sealed class ConnectionDiagnosticsService(
             Summary: "Connection succeeded and permissions were validated.",
             Troubleshooting: ConnectionFailureClassifier.Troubleshooting(ConnectionDiagnosticCode.Success),
             StagesReached: AllStages,
-            StagesNotReached: []);
+            StagesNotReached: [],
+            ConfiguredEncrypt: profile.Encrypt,
+            ConfiguredTrustServerCertificate: profile.TrustServerCertificate,
+            ConfiguredHostNameInCertificate: profile.HostNameInCertificate,
+            EncryptionVerified: profile.Encrypt,
+            CertificateValidationVerified: !profile.TrustServerCertificate,
+            SecurityWarnings: warnings);
     }
 
-    private static ConnectionDiagnosticResult Failure(ConnectionDiagnosticCode code, ConnectionStage failedStage, int? sqlErrorNumber)
+    private static ConnectionDiagnosticResult Failure(ConnectionDiagnosticCode code, ConnectionStage failedStage, int? sqlErrorNumber, EnvironmentProfile? profile)
     {
         var failedIndex = Array.IndexOf(AllStages, failedStage);
         var reached = AllStages[..failedIndex];
         var notReached = AllStages[(failedIndex + 1)..];
 
+        // The connection attempt did not succeed, so even if Encrypt/TrustServerCertificate
+        // are configured securely, we cannot claim either was actually VERIFIED this time —
+        // only that configuration states the intent. These are always false on any failure
+        // path, regardless of what's configured.
         return new ConnectionDiagnosticResult(
             Succeeded: false,
             Code: code,
@@ -96,7 +119,13 @@ public sealed class ConnectionDiagnosticsService(
             Summary: SummaryFor(code),
             Troubleshooting: ConnectionFailureClassifier.Troubleshooting(code),
             StagesReached: reached,
-            StagesNotReached: notReached);
+            StagesNotReached: notReached,
+            ConfiguredEncrypt: profile?.Encrypt,
+            ConfiguredTrustServerCertificate: profile?.TrustServerCertificate,
+            ConfiguredHostNameInCertificate: profile?.HostNameInCertificate,
+            EncryptionVerified: false,
+            CertificateValidationVerified: false,
+            SecurityWarnings: profile is null ? [] : TlsSecurityWarnings.For(profile.Encrypt, profile.TrustServerCertificate));
     }
 
     private static string SummaryFor(ConnectionDiagnosticCode code) => code switch

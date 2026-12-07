@@ -67,8 +67,9 @@ loaded automatically if present, is entirely optional, and takes precedence over
 `appsettings.json` for any key it repeats — you only need to include the keys you want to
 override. It is listed in `.gitignore` and must never be committed. Like every other
 configuration file in this project, it must **never** contain credentials — only non-secret
-routing information (`ServerName`, `DatabaseName`, `UseIntegratedAuth`, `CredentialKey`).
-Example, overriding just the Dev server name:
+routing information (`ServerName`, `DatabaseName`, `UseIntegratedAuth`, `CredentialKey`,
+`Encrypt`, `TrustServerCertificate`, `HostNameInCertificate`). Example, overriding just the
+Dev server name:
 
 ```json
 {
@@ -79,6 +80,46 @@ Example, overriding just the Dev server name:
   }
 }
 ```
+
+### TLS settings per environment
+
+Each environment has three independent TLS settings, all optional, defaulting to the secure
+position when omitted:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `Encrypt` | `true` | Whether the connection is encrypted at all. |
+| `TrustServerCertificate` | `false` | Whether the server's TLS certificate is validated. |
+| `HostNameInCertificate` | *(none)* | The hostname to validate the certificate against, if different from `ServerName`. |
+
+**If you hit a certificate error** (e.g. DataGrip-style `certificate_unknown` / "PKIX path
+building failed", or .NET's `UntrustedCertificate`/`CertificateHostnameMismatch` diagnostic
+codes from `check_connection`), the secure fix is almost always `HostNameInCertificate`, not
+`TrustServerCertificate`:
+
+```json
+{
+  "SqlServerReadOnlyMcp": {
+    "Environments": {
+      "Dev": { "HostNameInCertificate": "the-name-the-certificate-was-actually-issued-for" }
+    }
+  }
+}
+```
+
+This still fully validates the certificate — it just validates it against a different name,
+which is the right fix when you're connecting by IP address, through a load balancer, or via
+an alias that doesn't match the certificate's subject name.
+
+**Only if a DBA has confirmed the certificate itself is genuinely untrusted** (not just a
+name mismatch) and approved a temporary override while the real certificate gets fixed,
+set `TrustServerCertificate: true` for that one environment in `appsettings.Local.json`.
+Every `check_connection` call against that environment will then return an explicit
+`SecurityWarnings` entry calling this out, every time, success or failure — not just once —
+so nobody forgets it's set. `Encrypt: false` works the same way (and warns the same way) but
+should be rarer still, since it disables encryption entirely, not just certificate
+validation. Neither setting is ever changed automatically by this server; both require an
+explicit, administrator-authored line in configuration.
 
 ## 4. Manually configure secure Dev and Preprod credentials
 
@@ -155,6 +196,16 @@ SQL Server error number where one is available (e.g. `18456` for a login failure
 exception message, username, password, connection string, or server address — if you need
 more than the structured result provides, that's by design; escalate to a DBA with the
 `Code`/`FailedStage`/`SqlErrorNumber` rather than trying to get more detail out of the tool.
+
+The result also separately reports **configured** vs. **verified** TLS properties:
+`ConfiguredEncrypt`/`ConfiguredTrustServerCertificate`/`ConfiguredHostNameInCertificate`
+reflect this environment's configuration (null for all three if the environment itself isn't
+validly configured — there's no profile to report from), while `EncryptionVerified`/
+`CertificateValidationVerified` reflect what was actually observed on *this* attempt — both
+are `false` on any failure, even if the configuration is secure, because the connection never
+completed. If `Encrypt: false` or `TrustServerCertificate: true` is configured for this
+environment, `SecurityWarnings` will contain an explicit entry saying so on every single
+call, success or failure — never silently.
 
 If `Code` is `PermissionValidationFailure`, stop and show the DBA the findings in `Summary`
 before doing anything else with that environment.

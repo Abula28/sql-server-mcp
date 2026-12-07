@@ -37,7 +37,13 @@ public class EnvironmentToolsTests
             Summary: "SQL Server rejected the login.",
             Troubleshooting: "Verify the stored credential.",
             StagesReached: [ConnectionStage.ConfigurationResolution, ConnectionStage.CredentialResolution, ConnectionStage.NetworkConnection, ConnectionStage.TlsHandshake],
-            StagesNotReached: [ConnectionStage.DatabaseAccess, ConnectionStage.PermissionValidation]);
+            StagesNotReached: [ConnectionStage.DatabaseAccess, ConnectionStage.PermissionValidation],
+            ConfiguredEncrypt: true,
+            ConfiguredTrustServerCertificate: false,
+            ConfiguredHostNameInCertificate: null,
+            EncryptionVerified: false,
+            CertificateValidationVerified: false,
+            SecurityWarnings: []);
 
         diagnostics.Setup(d => d.DiagnoseAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>()))
             .ReturnsAsync(expected);
@@ -61,7 +67,7 @@ public class EnvironmentToolsTests
         var throttle = new RequestThrottle(Options.Create(new ServerRootOptions { MaxConcurrentRequests = 4 }));
 
         diagnostics.Setup(d => d.DiagnoseAsync(It.IsAny<SqlEnvironment>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new ConnectionDiagnosticResult(true, ConnectionDiagnosticCode.Success, null, null, "ok", "ok", [], []));
+            .ReturnsAsync(new ConnectionDiagnosticResult(true, ConnectionDiagnosticCode.Success, null, null, "ok", "ok", [], [], true, false, null, true, true, []));
 
         var tools = new EnvironmentTools(registry.Object, repository.Object, diagnostics.Object, permissionGate.Object, throttle, new ErrorSanitizer());
 

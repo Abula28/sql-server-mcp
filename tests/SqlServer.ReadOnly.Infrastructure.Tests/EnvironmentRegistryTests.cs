@@ -88,4 +88,67 @@ public class EnvironmentRegistryTests
         Assert.False(registry.TryGetProfile(SqlEnvironment.Dev, out _));
         Assert.False(registry.TryGetProfile(SqlEnvironment.Preprod, out _));
     }
+
+    [Fact]
+    public void TlsSettings_DefaultToSecure_WhenNotSpecifiedInConfig()
+    {
+        var registry = Build(new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Dev"] = new EnvironmentConfig { ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = true },
+        });
+
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Dev, out var profile));
+        Assert.True(profile.Encrypt);
+        Assert.False(profile.TrustServerCertificate);
+        Assert.Null(profile.HostNameInCertificate);
+    }
+
+    [Fact]
+    public void TlsSettings_ExplicitOverrides_PropagateIntoProfile()
+    {
+        var registry = Build(new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Dev"] = new EnvironmentConfig
+            {
+                ServerName = "dev-sql",
+                DatabaseName = "AppDb",
+                UseIntegratedAuth = true,
+                Encrypt = false,
+                TrustServerCertificate = true,
+                HostNameInCertificate = "alias.internal.example",
+            },
+        });
+
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Dev, out var profile));
+        Assert.False(profile.Encrypt);
+        Assert.True(profile.TrustServerCertificate);
+        Assert.Equal("alias.internal.example", profile.HostNameInCertificate);
+    }
+
+    [Fact]
+    public void TlsSettings_AreIndependentPerEnvironment()
+    {
+        var registry = Build(new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Dev"] = new EnvironmentConfig { ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = true, TrustServerCertificate = true },
+            ["Preprod"] = new EnvironmentConfig { ServerName = "preprod-sql", DatabaseName = "AppDb", UseIntegratedAuth = true },
+        });
+
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Dev, out var dev));
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Preprod, out var preprod));
+        Assert.True(dev.TrustServerCertificate);
+        Assert.False(preprod.TrustServerCertificate);
+    }
+
+    [Fact]
+    public void HostNameInCertificate_WhitespaceOnly_IsNormalizedToNull()
+    {
+        var registry = Build(new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Dev"] = new EnvironmentConfig { ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = true, HostNameInCertificate = "   " },
+        });
+
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Dev, out var profile));
+        Assert.Null(profile.HostNameInCertificate);
+    }
 }

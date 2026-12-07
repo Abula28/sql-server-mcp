@@ -17,12 +17,21 @@ public sealed class WindowsCredentialProvider(WindowsCredentialStore store) : IC
         {
             DataSource = profile.ServerName,
             InitialCatalog = profile.DatabaseName,
-            Encrypt = true,
-            TrustServerCertificate = false,
+            // Read directly from the resolved profile — never hardcoded, but also never
+            // defaulted insecurely here: EnvironmentConfig.Encrypt/TrustServerCertificate
+            // already default to true/false respectively, so a profile only ever carries a
+            // less-secure value when an administrator explicitly set one in configuration.
+            Encrypt = profile.Encrypt,
+            TrustServerCertificate = profile.TrustServerCertificate,
             ApplicationIntent = ApplicationIntent.ReadOnly,
             ApplicationName = "SqlServer.ReadOnly.Mcp",
             Pooling = true,
         };
+
+        if (!string.IsNullOrWhiteSpace(profile.HostNameInCertificate))
+        {
+            builder.HostNameInCertificate = profile.HostNameInCertificate;
+        }
 
         if (profile.UseIntegratedAuth)
         {

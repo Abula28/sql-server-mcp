@@ -46,6 +46,13 @@ public enum ConnectionDiagnosticCode
 /// connection strings, no server addresses. <see cref="SqlErrorNumber"/> is included because a
 /// bare SQL Server error NUMBER (e.g. 18456, 4060) is not sensitive on its own and is the single
 /// most useful piece of information for a DBA diagnosing the specific failure.
+///
+/// The <c>Configured*</c> fields report what this environment's configuration SAYS, and the
+/// <c>*Verified</c> fields report what was actually OBSERVED during this specific attempt —
+/// these are deliberately kept separate so a caller can never read "TrustServerCertificate is
+/// configured false" as "the certificate was actually validated this time." A field is null
+/// when the corresponding stage was never reached (e.g. after an InvalidConfiguration failure,
+/// there is no profile to report TLS configuration from at all).
 /// </summary>
 public sealed record ConnectionDiagnosticResult(
     bool Succeeded,
@@ -55,7 +62,40 @@ public sealed record ConnectionDiagnosticResult(
     string Summary,
     string Troubleshooting,
     IReadOnlyList<ConnectionStage> StagesReached,
-    IReadOnlyList<ConnectionStage> StagesNotReached);
+    IReadOnlyList<ConnectionStage> StagesNotReached,
+    bool? ConfiguredEncrypt,
+    bool? ConfiguredTrustServerCertificate,
+    string? ConfiguredHostNameInCertificate,
+    bool EncryptionVerified,
+    bool CertificateValidationVerified,
+    IReadOnlyList<string> SecurityWarnings);
+
+/// <summary>
+/// Pure, testable generation of the explicit security warnings a configuration implies,
+/// independent of whether any particular connection attempt succeeded or failed — an
+/// administrator who has set Encrypt=false or TrustServerCertificate=true for an environment
+/// should see that warning on every check_connection call against it, success or failure,
+/// never just once.
+/// </summary>
+public static class TlsSecurityWarnings
+{
+    public static IReadOnlyList<string> For(bool encrypt, bool trustServerCertificate)
+    {
+        var warnings = new List<string>();
+
+        if (!encrypt)
+        {
+            warnings.Add("Encrypt=false: this connection is NOT encrypted. All traffic, including query results, travels in plaintext on the network. This should only ever be a deliberate, administrator-approved, temporary override — never a permanent setting.");
+        }
+
+        if (trustServerCertificate)
+        {
+            warnings.Add("TrustServerCertificate=true: the server's TLS certificate is NOT being validated. This permits an undetectable man-in-the-middle attack. This must be an explicit, administrator-approved override for a known certificate problem — prefer configuring HostNameInCertificate instead if the real issue is a hostname mismatch, which stays fully validated.");
+        }
+
+        return warnings;
+    }
+}
 
 /// <summary>
 /// Runs a full staged connection attempt for diagnostic purposes (used by check_connection) and

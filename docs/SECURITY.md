@@ -57,6 +57,53 @@ and `tests/SqlServer.ReadOnly.Mcp.Tests/ToolSupportGatingTests.cs` cover this di
 `ToolInventoryTests.EveryToolTypeClass_DependsOnThePermissionGate` guards against a future
 tool class being added without the dependency.
 
+## Configurable TLS settings — secure by default, explicit to change
+
+Each environment has three independent TLS settings: `Encrypt` (default `true`),
+`TrustServerCertificate` (default `false`), and `HostNameInCertificate` (default none). This
+exists because an independent DataGrip test against one environment returned
+`certificate_unknown`/"PKIX path building failed" with `encrypt=true,
+trustServerCertificate=false` but connected with `encrypt=false` — a real, specific
+certificate trust problem, not a reason to weaken the default posture project-wide.
+
+- **These three settings are read exactly as configured, with no automatic fallback.**
+  `SqlConnectionFactory` never retries a failed connection with weaker settings, and nothing
+  in this codebase flips `Encrypt` or `TrustServerCertificate` based on a prior failure. The
+  only way either becomes non-default is an explicit, administrator-authored line in
+  `appsettings.json` or `appsettings.Local.json` — see README.md "TLS settings per
+  environment".
+- **`HostNameInCertificate` is the secure fix for a hostname mismatch.** It still fully
+  validates the certificate — just against a different name than `ServerName` — which is the
+  right answer when the actual problem is connecting by IP/alias/load-balancer rather than an
+  actually-untrusted certificate. This setting alone never produces a security warning,
+  because it doesn't reduce validation.
+- **`TrustServerCertificate: true` and `Encrypt: false` both produce an explicit, persistent
+  warning.** `check_connection`'s `ConnectionDiagnosticResult.SecurityWarnings` contains a
+  specific entry for either one, on *every* call against that environment — success or
+  failure — not just the first time, so the condition can't be missed or forgotten about.
+  `SqlConnectionFactory` additionally logs a warning (to stderr, sanitized) every time it
+  opens a connection under either setting, independent of whether `check_connection` is ever
+  called.
+- **Configured vs. verified are reported separately.** `ConnectionDiagnosticResult` reports
+  what the environment is *configured* to do (`ConfiguredEncrypt`,
+  `ConfiguredTrustServerCertificate`, `ConfiguredHostNameInCertificate`) separately from what
+  was actually *verified* on this specific attempt (`EncryptionVerified`,
+  `CertificateValidationVerified`). Both verified fields are `false` on any failed attempt,
+  regardless of configuration — a failed connection never gets to claim its (secure or
+  insecure) TLS settings were actually exercised. When `TrustServerCertificate` is `true`,
+  `CertificateValidationVerified` is `false` even on success, because validation was skipped
+  entirely, not performed-and-passed.
+- **Every other control is unchanged.** `IPermissionGate`, credential handling (Windows
+  Integrated Auth / Windows Credential Manager), the fixed metadata-only query surface, and
+  the absence of any write/mutation tool are all independent of these TLS settings — a
+  deliberately downgraded TLS posture on one environment does not weaken any of them.
+
+`tests/SqlServer.ReadOnly.Core.Tests/TlsSecurityWarningsTests.cs`,
+`tests/SqlServer.ReadOnly.Infrastructure.Tests/WindowsCredentialProviderTlsTests.cs`,
+`EnvironmentRegistryTests`' TLS cases, and `ConnectionDiagnosticsServiceTests`' TLS cases
+cover every supported configuration (secure defaults, `Encrypt: false` alone,
+`TrustServerCertificate: true` alone, both together, and `HostNameInCertificate` alone).
+
 ## Credential handling
 
 - Default: **Windows Integrated Authentication**. No secret exists anywhere for the MCP
@@ -138,3 +185,6 @@ API) — this server does not make that decision for you.
 - Connect to a Production environment — there is no code path by which "Production" resolves
   to a valid `SqlEnvironment`.
 - Create database users, grant permissions, or run setup/migration scripts automatically.
+- Automatically downgrade encryption or certificate validation for any environment, under any
+  circumstance (including a failed connection) — `Encrypt`/`TrustServerCertificate` are read
+  exactly as configured and nothing retries with weaker settings.
