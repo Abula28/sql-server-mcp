@@ -9,6 +9,7 @@ using SqlServer.ReadOnly.Mcp.Tools;
 using Xunit;
 using Microsoft.Extensions.Options;
 using ModelContextProtocol;
+using System.Linq;
 
 namespace SqlServer.ReadOnly.Mcp.Tests;
 
@@ -116,5 +117,38 @@ public class ToolSupportGatingTests
         // gate instance for it to accidentally skip, which is the point.
         var result = await ToolSupport.RunUngatedAsync(NewThrottle(), new ErrorSanitizer(), () => Task.FromResult("ok"), CancellationToken.None);
         Assert.Equal("ok", result);
+    }
+
+    /// <summary>
+    /// End-to-end proof (real PermissionGate, not a mocked one) that compare_procedures-style
+    /// multi-environment gating respects each environment's own configured PermissionPolicy
+    /// independently: Dev is explicitly approved as MetadataOnly with an elevated principal and
+    /// must pass, Preprod is Strict with an identically elevated principal and must still block
+    /// the action — proving one environment's relaxed policy never leaks into the other.
+    /// </summary>
+    [Fact]
+    public async Task RunGatedAsync_RealPermissionGate_RespectsEachEnvironmentsOwnPolicyIndependently()
+    {
+        var validator = new Mock<IPermissionValidator>();
+        validator.Setup(v => v.ValidateAsync(It.IsAny<SqlEnvironment>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PermissionValidationResult(false, ["Principal is a member of db_owner."]));
+
+        var devProfile = new EnvironmentProfile(SqlEnvironment.Dev, "dev-sql", "db", true, null, true, false, null, PermissionPolicy.MetadataOnly);
+        var preprodProfile = new EnvironmentProfile(SqlEnvironment.Preprod, "preprod-sql", "db", true, null, true, false, null, PermissionPolicy.Strict);
+        var registry = new Mock<IEnvironmentRegistry>();
+        registry.Setup(r => r.TryGetProfile(SqlEnvironment.Dev, out devProfile)).Returns(true);
+        registry.Setup(r => r.TryGetProfile(SqlEnvironment.Preprod, out preprodProfile)).Returns(true);
+
+        var gate = new PermissionGate(validator.Object, registry.Object, TimeProvider.System, NullLogger<PermissionGate>.Instance);
+        var actionRan = false;
+
+        await Assert.ThrowsAsync<McpException>(() => ToolSupport.RunGatedAsync(
+            NewThrottle(), new ErrorSanitizer(), gate, [SqlEnvironment.Dev, SqlEnvironment.Preprod],
+            () => { actionRan = true; return Task.FromResult(1); },
+            CancellationToken.None));
+
+        // Preprod (Strict) blocked the action before it ever ran, even though Dev
+        // (MetadataOnly) would have permitted the identical elevated finding.
+        Assert.False(actionRan);
     }
 }

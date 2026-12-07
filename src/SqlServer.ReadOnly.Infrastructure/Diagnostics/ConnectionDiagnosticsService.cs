@@ -60,9 +60,18 @@ public sealed class ConnectionDiagnosticsService(
         // validation — the live, uncached check (this service IS check_connection's live
         // check; nothing here reads from IPermissionGate's cache).
         var permissionResult = await permissionValidator.ValidateAsync(environment, cancellationToken).ConfigureAwait(false);
-        var warnings = TlsSecurityWarnings.For(profile.Encrypt, profile.TrustServerCertificate);
+        var warnings = new List<string>(TlsSecurityWarnings.For(profile.Encrypt, profile.TrustServerCertificate));
+        var outcome = PermissionPolicyDecision.Evaluate(profile.PermissionPolicy, permissionResult);
 
-        if (!permissionResult.IsValid)
+        if (profile.PermissionPolicy == PermissionPolicy.MetadataOnly && !outcome.NoElevatedPermissionsDetected && !permissionResult.InspectionFailed)
+        {
+            // Never suppressed, never folded quietly into the generic TLS warning list without
+            // this exact, explicit sentence — see CLAUDE.md requirement that a MetadataOnly
+            // connection using an elevated principal must not misrepresent itself as read-only.
+            warnings.Add("MetadataOnly policy is active. The database principal has elevated permissions. This MCP server restricts its own operations to predefined metadata queries, but the underlying database account is not read-only.");
+        }
+
+        if (!outcome.AccessPermitted)
         {
             return new ConnectionDiagnosticResult(
                 Succeeded: false,
@@ -89,7 +98,12 @@ public sealed class ConnectionDiagnosticsService(
                 SqlErrorClass: null,
                 SocketErrorCode: null,
                 NativeErrorCode: null,
-                Operation: ConnectionOperation.PermissionValidation);
+                Operation: ConnectionOperation.PermissionValidation,
+                ConfiguredPermissionPolicy: profile.PermissionPolicy.ToString(),
+                PermissionInspectionSucceeded: !permissionResult.InspectionFailed,
+                NoElevatedPermissionsDetected: outcome.NoElevatedPermissionsDetected,
+                MetadataAccessPermitted: outcome.AccessPermitted,
+                PermissionFindings: permissionResult.Findings);
         }
 
         return new ConnectionDiagnosticResult(
@@ -97,7 +111,9 @@ public sealed class ConnectionDiagnosticsService(
             Code: ConnectionDiagnosticCode.Success,
             FailedStage: null,
             SqlErrorNumber: null,
-            Summary: "Connection succeeded and permissions were validated.",
+            Summary: outcome.NoElevatedPermissionsDetected
+                ? "Connection succeeded and permissions were validated."
+                : $"Connection succeeded. Metadata access is permitted under the configured MetadataOnly policy, but the principal has elevated permissions: {string.Join("; ", permissionResult.Findings)}",
             Troubleshooting: ConnectionFailureClassifier.Troubleshooting(ConnectionDiagnosticCode.Success),
             StagesReached: AllStages,
             StagesNotReached: [],
@@ -114,7 +130,12 @@ public sealed class ConnectionDiagnosticsService(
             SqlErrorClass: null,
             SocketErrorCode: null,
             NativeErrorCode: null,
-            Operation: null);
+            Operation: null,
+            ConfiguredPermissionPolicy: profile.PermissionPolicy.ToString(),
+            PermissionInspectionSucceeded: !permissionResult.InspectionFailed,
+            NoElevatedPermissionsDetected: outcome.NoElevatedPermissionsDetected,
+            MetadataAccessPermitted: outcome.AccessPermitted,
+            PermissionFindings: permissionResult.Findings);
     }
 
     private static ConnectionDiagnosticResult Failure(ConnectionDiagnosticCode code, ConnectionStage? failedStage, ConnectionFailureSignal? signal, EnvironmentProfile? profile)
@@ -169,7 +190,11 @@ public sealed class ConnectionDiagnosticsService(
             SqlErrorClass: signal?.SqlErrorClass,
             SocketErrorCode: signal?.SocketErrorCode?.ToString(),
             NativeErrorCode: signal?.NativeErrorCode,
-            Operation: signal?.Operation);
+            Operation: signal?.Operation,
+            // Permission validation was never reached on this path — report only what IS
+            // known (the configured policy, if a profile exists at all) and leave the rest
+            // null rather than guessing an inspection outcome that never happened.
+            ConfiguredPermissionPolicy: profile?.PermissionPolicy.ToString());
     }
 
     private static string SummaryFor(ConnectionDiagnosticCode code) => code switch

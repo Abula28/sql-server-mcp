@@ -37,6 +37,16 @@ public sealed class EnvironmentRegistry : IEnvironmentRegistry
                 continue;
             }
 
+            // Unlike the malformed-field cases above (silently dropped — the entry is simply
+            // incomplete), an invalid PermissionPolicy value is a security-relevant typo that
+            // must be loud: it throws and takes the whole server down at startup instead of
+            // quietly continuing without this environment. See
+            // InvalidPermissionPolicyConfigurationException for why.
+            if (!PermissionPolicyParser.TryParse(config.PermissionPolicy, out var permissionPolicy))
+            {
+                throw new InvalidPermissionPolicyConfigurationException(key);
+            }
+
             _profiles[environment] = new EnvironmentProfile(
                 environment,
                 config.ServerName.Trim(),
@@ -45,7 +55,8 @@ public sealed class EnvironmentRegistry : IEnvironmentRegistry
                 config.CredentialKey?.Trim(),
                 config.Encrypt,
                 config.TrustServerCertificate,
-                string.IsNullOrWhiteSpace(config.HostNameInCertificate) ? null : config.HostNameInCertificate.Trim());
+                string.IsNullOrWhiteSpace(config.HostNameInCertificate) ? null : config.HostNameInCertificate.Trim(),
+                permissionPolicy);
         }
     }
 

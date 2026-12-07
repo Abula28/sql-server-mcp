@@ -56,7 +56,14 @@ public sealed class PermissionValidator(ISqlConnectionFactory connectionFactory,
                 }
                 else
                 {
-                    findings.Add("Unable to evaluate role membership (no row returned).");
+                    // The inspection itself did not produce a determinate result — this is
+                    // "the check could not be completed", not "a positive finding of
+                    // elevation". It must set InspectionFailed so PermissionPolicyDecision
+                    // fails closed under MetadataOnly exactly as it does under Strict,
+                    // instead of falling through to the generic findings-based path where
+                    // MetadataOnly would otherwise be allowed to downgrade it to a warning.
+                    logger.LogWarning("Permission validation produced no row for environment {Environment}; failing closed.", environment);
+                    return new PermissionValidationResult(false, ["Unable to evaluate role membership (no row returned); treating as invalid."], InspectionFailed: true);
                 }
             }
 
@@ -78,7 +85,7 @@ public sealed class PermissionValidator(ISqlConnectionFactory connectionFactory,
         catch (Exception ex)
         {
             logger.LogWarning("Permission validation failed to execute for environment {Environment}; failing closed.", environment);
-            return new PermissionValidationResult(false, [$"Validation could not be completed ({ex.GetType().Name}); treating as invalid."]);
+            return new PermissionValidationResult(false, [$"Validation could not be completed ({ex.GetType().Name}); treating as invalid."], InspectionFailed: true);
         }
 
         return new PermissionValidationResult(findings.Count == 0, findings);

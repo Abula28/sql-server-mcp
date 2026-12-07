@@ -19,8 +19,8 @@ namespace SqlServer.ReadOnly.Infrastructure.Tests;
 /// </summary>
 public class ConnectionDiagnosticsServiceTests
 {
-    private static EnvironmentProfile DevProfile(bool encrypt = true, bool trustServerCertificate = false, string? hostNameInCertificate = null)
-        => new(SqlEnvironment.Dev, "synthetic-test-server", "synthetic-test-db", true, null, encrypt, trustServerCertificate, hostNameInCertificate);
+    private static EnvironmentProfile DevProfile(bool encrypt = true, bool trustServerCertificate = false, string? hostNameInCertificate = null, PermissionPolicy permissionPolicy = PermissionPolicy.Strict)
+        => new(SqlEnvironment.Dev, "synthetic-test-server", "synthetic-test-db", true, null, encrypt, trustServerCertificate, hostNameInCertificate, permissionPolicy);
 
     private static (Mock<IEnvironmentRegistry> Registry, Mock<ISqlConnectionFactory> Factory, Mock<IPermissionValidator> Validator, ConnectionDiagnosticsService Service)
         BuildHarness(EnvironmentProfile? profileOverride = null)
@@ -218,6 +218,81 @@ public class ConnectionDiagnosticsServiceTests
         Assert.Equal(6, result.StagesReached.Count);
         Assert.DoesNotContain(ConnectionStage.PermissionValidation, result.StagesReached);
         Assert.Contains("db_owner", result.Summary);
+        Assert.Equal(nameof(PermissionPolicy.Strict), result.ConfiguredPermissionPolicy);
+        Assert.Equal(false, result.MetadataAccessPermitted);
+        Assert.Equal(false, result.NoElevatedPermissionsDetected);
+        Assert.Contains("db_owner", result.PermissionFindings!.Single());
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_MetadataOnly_ElevatedPrincipal_PermitsAccess_ButDoesNotClaimStrictLeastPrivilege()
+    {
+        var (_, factory, validator, service) = BuildHarness(DevProfile(permissionPolicy: PermissionPolicy.MetadataOnly));
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new SqlConnection());
+        validator.Setup(v => v.ValidateAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PermissionValidationResult(false, ["Principal is a member of db_owner."]));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        // Access is permitted under the explicitly configured policy...
+        Assert.True(result.Succeeded);
+        Assert.Equal(nameof(PermissionPolicy.MetadataOnly), result.ConfiguredPermissionPolicy);
+        Assert.Equal(true, result.MetadataAccessPermitted);
+        // ...but this must never be misread as "the principal passed strict least-privilege
+        // validation" — that claim must stay false.
+        Assert.Equal(false, result.NoElevatedPermissionsDetected);
+        Assert.True(result.ApplicationEnforcesMetadataOnlyAccess);
+        Assert.Contains("db_owner", result.PermissionFindings!.Single());
+        // The prominent, exact warning sentence must be present and never suppressed.
+        Assert.Contains(result.SecurityWarnings, w => w.Contains("MetadataOnly policy is active") && w.Contains("not read-only"));
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_MetadataOnly_CleanPrincipal_PermitsAccess_AndReportsNoElevatedPermissions()
+    {
+        var (_, factory, validator, service) = BuildHarness(DevProfile(permissionPolicy: PermissionPolicy.MetadataOnly));
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new SqlConnection());
+        validator.Setup(v => v.ValidateAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new PermissionValidationResult(true, []));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(true, result.NoElevatedPermissionsDetected);
+        Assert.DoesNotContain(result.SecurityWarnings, w => w.Contains("MetadataOnly policy is active"));
+    }
+
+    /// <summary>
+    /// The one scenario MetadataOnly must not relax: an inspection that could not complete at
+    /// all is not "elevated permissions found" and must still block access, identically to
+    /// Strict.
+    /// </summary>
+    [Fact]
+    public async Task DiagnoseAsync_MetadataOnly_InspectionFailure_StillBlocksAccess()
+    {
+        var (_, factory, validator, service) = BuildHarness(DevProfile(permissionPolicy: PermissionPolicy.MetadataOnly));
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new SqlConnection());
+        validator.Setup(v => v.ValidateAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PermissionValidationResult(false, ["Validation could not be completed."], InspectionFailed: true));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(false, result.MetadataAccessPermitted);
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_Strict_CleanPrincipal_ReportsConfiguredPolicyAndNoElevatedPermissions()
+    {
+        var (_, factory, validator, service) = BuildHarness(DevProfile(permissionPolicy: PermissionPolicy.Strict));
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new SqlConnection());
+        validator.Setup(v => v.ValidateAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new PermissionValidationResult(true, []));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(nameof(PermissionPolicy.Strict), result.ConfiguredPermissionPolicy);
+        Assert.Equal(true, result.PermissionInspectionSucceeded);
+        Assert.Equal(true, result.NoElevatedPermissionsDetected);
     }
 
     [Fact]

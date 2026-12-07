@@ -22,6 +22,10 @@ public class PermissionValidatorTests
 
         Assert.False(result.IsValid);
         Assert.NotEmpty(result.Findings);
+        // Distinguishes "the check itself could not run" from "it ran and found an elevated
+        // permission" — PermissionPolicyDecision relies on this to fail closed under both
+        // policies, not just Strict.
+        Assert.True(result.InspectionFailed);
     }
 
     [Fact]

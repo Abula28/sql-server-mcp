@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Options;
 using SqlServer.ReadOnly.Core;
+using SqlServer.ReadOnly.Core.Security;
 using SqlServer.ReadOnly.Infrastructure.Configuration;
 using Xunit;
 
@@ -150,5 +151,74 @@ public class EnvironmentRegistryTests
 
         Assert.True(registry.TryGetProfile(SqlEnvironment.Dev, out var profile));
         Assert.Null(profile.HostNameInCertificate);
+    }
+
+    [Fact]
+    public void PermissionPolicy_DefaultsToStrict_WhenNotSpecifiedInConfig()
+    {
+        var registry = Build(new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Dev"] = new EnvironmentConfig { ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = true },
+        });
+
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Dev, out var profile));
+        Assert.Equal(PermissionPolicy.Strict, profile.PermissionPolicy);
+    }
+
+    [Fact]
+    public void PermissionPolicy_ExplicitMetadataOnly_PropagatesIntoProfile()
+    {
+        var registry = Build(new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Dev"] = new EnvironmentConfig { ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = true, PermissionPolicy = "MetadataOnly" },
+        });
+
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Dev, out var profile));
+        Assert.Equal(PermissionPolicy.MetadataOnly, profile.PermissionPolicy);
+    }
+
+    [Fact]
+    public void PermissionPolicy_IsIndependentPerEnvironment()
+    {
+        var registry = Build(new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Dev"] = new EnvironmentConfig { ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = true, PermissionPolicy = "MetadataOnly" },
+            ["Preprod"] = new EnvironmentConfig { ServerName = "preprod-sql", DatabaseName = "AppDb", UseIntegratedAuth = true },
+        });
+
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Dev, out var dev));
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Preprod, out var preprod));
+        Assert.Equal(PermissionPolicy.MetadataOnly, dev.PermissionPolicy);
+        Assert.Equal(PermissionPolicy.Strict, preprod.PermissionPolicy);
+    }
+
+    /// <summary>
+    /// An invalid PermissionPolicy value must be loud, not quietly absorbed like a missing
+    /// server/database name. Constructing the registry — the point where configuration is
+    /// first bound and validated — must throw rather than silently drop the environment and
+    /// let the server start as if it had simply never been configured.
+    /// </summary>
+    [Fact]
+    public void PermissionPolicy_InvalidValue_ThrowsExplicitConfigurationError_InsteadOfSilentlyDropping()
+    {
+        var ex = Assert.Throws<InvalidPermissionPolicyConfigurationException>(() => Build(new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Dev"] = new EnvironmentConfig { ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = true, PermissionPolicy = "Permissive" },
+        }));
+
+        Assert.Contains("Dev", ex.Message);
+        Assert.Contains("Strict", ex.Message);
+        Assert.Contains("MetadataOnly", ex.Message);
+        // The invalid raw value itself must never be echoed back.
+        Assert.DoesNotContain("Permissive", ex.Message);
+    }
+
+    [Fact]
+    public void PermissionPolicy_BlankValue_ThrowsExplicitConfigurationError()
+    {
+        Assert.Throws<InvalidPermissionPolicyConfigurationException>(() => Build(new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Dev"] = new EnvironmentConfig { ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = true, PermissionPolicy = "" },
+        }));
     }
 }

@@ -95,6 +95,19 @@ public static class ConnectionOperationTag
 /// pattern — in that case this never pretends a later stage (TLS, SQL auth, ...) was reached or
 /// not reached; see <see cref="Operation"/> for what IS known in that situation.
 /// </summary>
+/// <summary>
+/// The permission-policy fields below are deliberately split so a <c>MetadataOnly</c>
+/// connection using an elevated principal can never be misread as having passed strict
+/// least-privilege validation: <see cref="ConfiguredPermissionPolicy"/>/<see cref="MetadataAccessPermitted"/>
+/// report what the *configured policy* allows, while <see cref="NoElevatedPermissionsDetected"/>
+/// reports the inspection's own finding independent of policy. A successful
+/// <see cref="Succeeded"/> under <c>MetadataOnly</c> with <see cref="NoElevatedPermissionsDetected"/>
+/// false means "access is permitted under the policy you explicitly configured," never "the
+/// principal is least-privilege." <see cref="ApplicationEnforcesMetadataOnlyAccess"/> is a fixed
+/// architectural fact (this server only ever issues its own predefined metadata queries) and is
+/// always true regardless of connection outcome — it is reported here so a caller never has to
+/// infer it, not because it varies.
+/// </summary>
 public sealed record ConnectionDiagnosticResult(
     bool Succeeded,
     ConnectionDiagnosticCode Code,
@@ -117,7 +130,13 @@ public sealed record ConnectionDiagnosticResult(
     byte? SqlErrorClass,
     string? SocketErrorCode,
     int? NativeErrorCode,
-    ConnectionOperation? Operation);
+    ConnectionOperation? Operation,
+    string? ConfiguredPermissionPolicy = null,
+    bool? PermissionInspectionSucceeded = null,
+    bool? NoElevatedPermissionsDetected = null,
+    bool? MetadataAccessPermitted = null,
+    bool ApplicationEnforcesMetadataOnlyAccess = true,
+    IReadOnlyList<string>? PermissionFindings = null);
 
 /// <summary>
 /// Pure, testable generation of the explicit security warnings a configuration implies,

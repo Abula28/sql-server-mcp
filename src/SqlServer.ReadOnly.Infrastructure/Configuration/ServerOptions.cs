@@ -58,6 +58,14 @@ public sealed class EnvironmentConfig
     /// <see cref="TrustServerCertificate"/> is true, since no validation occurs in that case.
     /// </summary>
     public string? HostNameInCertificate { get; set; }
+
+    /// <summary>
+    /// "Strict" (default) or "MetadataOnly" — see <see cref="SqlServer.ReadOnly.Core.Security.PermissionPolicy"/>.
+    /// Parsed and validated by <see cref="SqlServer.ReadOnly.Infrastructure.Configuration.EnvironmentRegistry"/>;
+    /// an unrecognized value fails server startup rather than silently dropping this
+    /// environment or falling back to a default.
+    /// </summary>
+    public string PermissionPolicy { get; set; } = "Strict";
 }
 
 public sealed class ServerRootOptions
