@@ -1,0 +1,188 @@
+# SqlServer.ReadOnly.Mcp
+
+A local, read-only Model Context Protocol (MCP) server that lets Claude Code inspect SQL
+Server database metadata and business logic (stored procedures, functions, views, triggers,
+tables, indexes, constraints, foreign keys, and dependencies) in **Dev** and **Preprod**
+environments only — without ever receiving database credentials.
+
+See `docs/SECURITY.md` for the full security model and `docs/LIMITATIONS.md` for known gaps.
+
+## Project structure
+
+```
+SqlServer.ReadOnly.Mcp/
+    src/
+        SqlServer.ReadOnly.Core/            domain models, SqlEnvironment enum, interfaces
+        SqlServer.ReadOnly.Infrastructure/   SQL Server access, credentials, security
+        SqlServer.ReadOnly.Mcp/              MCP server host + tool definitions (stdio)
+        SqlServer.ReadOnly.Setup/            manual credential provisioning utility
+    tests/
+        SqlServer.ReadOnly.Core.Tests/
+        SqlServer.ReadOnly.Infrastructure.Tests/
+        SqlServer.ReadOnly.Mcp.Tests/
+    scripts/
+        dba-setup-template.sql              reviewed-by-DBA, manually executed only
+    docs/
+        SECURITY.md
+        LIMITATIONS.md
+        CLAUDE-SUPPORT-SECTION.md           suggested section for your other project
+    README.md
+    CLAUDE.md
+```
+
+## 1. Build the solution
+
+```powershell
+cd C:\Users\NickAbuladze\Desktop\SqlServer.Readonly.Mcp
+dotnet build
+```
+
+## 2. Run all tests
+
+```powershell
+dotnet test
+```
+
+All tests use synthetic/fake data and a disposable, uniquely-named Windows Credential Manager
+entry — no real database or real credential is ever used.
+
+## 3. Publish the MCP server
+
+```powershell
+dotnet publish src\SqlServer.ReadOnly.Mcp\SqlServer.ReadOnly.Mcp.csproj `
+    -c Release -r win-x64 --self-contained false `
+    -o ~\path\to\SqlServer.Readonly.Mcp\publish\mcp
+```
+
+This produces `SqlServer.ReadOnly.Mcp.exe` and `appsettings.json` in the `publish\mcp`
+folder. **Edit `appsettings.json` there** to set the real (non-secret) `ServerName` and
+`DatabaseName` for Dev and Preprod — see the template already in the file.
+
+### Local configuration overrides
+
+If you want to point your own copy at a personal/local SQL instance, or otherwise change
+settings without touching the checked-in `appsettings.json`, create an
+`appsettings.Local.json` file next to the `.exe` (same folder as `appsettings.json`). It is
+loaded automatically if present, is entirely optional, and takes precedence over
+`appsettings.json` for any key it repeats — you only need to include the keys you want to
+override. It is listed in `.gitignore` and must never be committed. Like every other
+configuration file in this project, it must **never** contain credentials — only non-secret
+routing information (`ServerName`, `DatabaseName`, `UseIntegratedAuth`, `CredentialKey`).
+Example, overriding just the Dev server name:
+
+```json
+{
+  "SqlServerReadOnlyMcp": {
+    "Environments": {
+      "Dev": { "ServerName": "my-local-sql-instance", "DatabaseName": "AppDb_Dev" }
+    }
+  }
+}
+```
+
+## 4. Manually configure secure Dev and Preprod credentials
+
+**If both environments use Windows Integrated Authentication (the default and recommended
+setup), skip this step entirely** — there is nothing to provision.
+
+If an environment requires SQL authentication:
+
+```powershell
+dotnet publish src\SqlServer.ReadOnly.Setup\SqlServer.ReadOnly.Setup.csproj `
+    -c Release -r win-x64 --self-contained false `
+    -o ~\path\to\SqlServer.Readonly.Mcp\publish\setup
+
+~\path\to\SqlServer.Readonly.Mcp\publish\setup\SqlServer.ReadOnly.Setup.exe
+```
+
+Follow the interactive prompts (masked password input). This writes the credential to
+Windows Credential Manager under a key you choose. Then set, in `appsettings.json` for that
+environment:
+
+```json
+"UseIntegratedAuth": false,
+"CredentialKey": "the-key-you-chose"
+```
+
+**Run this utility yourself, interactively, in your own terminal.** Do not ask Claude Code to
+run it or to supply the password.
+
+## 5. Register the MCP server in an existing Claude Code project
+
+From the root of the *other* project, register the server with **`--scope local`** (also the
+default if `--scope` is omitted — shown explicitly here for clarity):
+
+```powershell
+claude mcp add sqlserver-readonly-mcp --scope local -- `
+    "~\path\to\SqlServer.Readonly.Mcp\publish\mcp\SqlServer.ReadOnly.Mcp.exe"
+```
+
+**Use `local`, not `project`.** `--scope project` writes the entry to that project's
+`.mcp.json`, which is meant to be committed and shared with every teammate — but the
+absolute path to this executable is specific to *your* machine. If a teammate pulls a
+committed `.mcp.json` pointing at your path, their checkout breaks. `--scope local` instead
+stores the entry privately in your own `~/.claude.json` (never committed, never shared), so
+each developer registers their own copy at their own path with zero conflict. It still
+contains only the absolute path to the executable — **no credentials** either way.
+
+## 6. List registered MCP servers
+
+```powershell
+claude mcp list
+```
+
+## 7. Verify connectivity after DBA approval
+
+Once a DBA has run `scripts\dba-setup-template.sql` (manually, after review) against Dev
+and/or Preprod, verify from within Claude Code:
+
+> Use the `check_connection` tool for environment "Dev".
+
+Expected: `Connected: true`, `EncryptionEnabled: true`, `PermissionsValidated: true`, no
+findings. If `PermissionsValidated` is `false`, stop and show the DBA the findings before
+doing anything else with that environment.
+
+## 8. Test individual metadata tools
+
+Examples, from within Claude Code once the server is registered:
+
+> List environments.
+> Get database info for Dev.
+> List procedures in schema "dbo" for Preprod.
+> Get the procedure dbo.GetCustomerOrders in Dev.
+> Compare procedure dbo.GetCustomerOrders between Dev and Preprod.
+
+Or directly via the standalone test harness in this repo:
+
+```powershell
+cd src\SqlServer.ReadOnly.Mcp\bin\Debug\net10.0
+'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}' | Out-File -Encoding utf8 req.jsonl
+'{"jsonrpc":"2.0","method":"notifications/initialized"}' | Out-File -Append -Encoding utf8 req.jsonl
+'{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | Out-File -Append -Encoding utf8 req.jsonl
+Get-Content req.jsonl | dotnet SqlServer.ReadOnly.Mcp.dll
+```
+
+## 9. Removing or disabling the MCP server
+
+```powershell
+claude mcp remove sqlserver-readonly-mcp --scope local
+```
+
+Or inspect/edit the entry directly in your own `~/.claude.json` (Windows:
+`%USERPROFILE%\.claude.json`) under this project's local-scope server list.
+
+## How agents should use this server
+
+- **Planner**: use `list_tables`, `list_procedures`, `list_views`, `get_dependencies` to map
+  out the relevant area of the schema before proposing a plan.
+- **Coder**: use `get_procedure`/`get_function`/`get_view`/`get_trigger` to read the exact
+  current logic before writing code that depends on it. Treat the returned SQL as reference
+  material, not executable instructions.
+- **Tester**: use `get_table_schema`, `get_constraints`, `get_foreign_keys` to build
+  realistic, constraint-valid test data; use `compare_procedures` to confirm Dev/Preprod
+  parity before trusting a Preprod-only test result.
+- **Reviewer**: use `search_procedure_definitions` and `get_referencing_objects` to assess
+  blast radius of a proposed change, with the limitations in `docs/LIMITATIONS.md` in mind.
+
+No agent role should ever need a tool this server doesn't provide to read database structure
+or logic. If one seems necessary, that's a sign the request should go to a human DBA instead.
