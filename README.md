@@ -33,7 +33,7 @@ SqlServer.ReadOnly.Mcp/
 ## 1. Build the solution
 
 ```powershell
-cd C:\Users\NickAbuladze\Desktop\SqlServer.Readonly.Mcp
+cd ~\path\to\SqlServer.Readonly.Mcp
 dotnet build
 ```
 
