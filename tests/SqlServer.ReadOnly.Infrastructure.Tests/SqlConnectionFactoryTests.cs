@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
 using SqlServer.ReadOnly.Core;
+using SqlServer.ReadOnly.Core.Diagnostics;
 using SqlServer.ReadOnly.Core.Security;
 using SqlServer.ReadOnly.Infrastructure.Configuration;
 using SqlServer.ReadOnly.Infrastructure.Connections;
@@ -47,6 +48,51 @@ public class SqlConnectionFactoryTests
 
         await Assert.ThrowsAsync<CredentialNotConfiguredException>(
             () => factory.OpenAsync(SqlEnvironment.Dev, CancellationToken.None));
+    }
+
+    /// <summary>
+    /// Regression test for Task 2's "distinguish these operations explicitly" requirement:
+    /// ADO.NET gives no external hook to tell credential retrieval, connection-string
+    /// construction, SqlConnection construction, and OpenAsync apart once a single OpenAsync
+    /// call has already thrown, so SqlConnectionFactory tags the exception with which of its
+    /// own steps actually threw, before any outside classifier has to guess.
+    /// </summary>
+    [Fact]
+    public async Task OpenAsync_CredentialProviderThrows_TagsExceptionWithCredentialRetrievalOperation()
+    {
+        var registry = new EnvironmentRegistry(Options.Create(new ServerRootOptions
+        {
+            Environments = new(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Dev"] = new EnvironmentConfig { ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = false, CredentialKey = "unprovisioned-test-key" },
+            },
+        }));
+        var credentialProvider = new ThrowingCredentialProvider();
+        var factory = new SqlConnectionFactory(registry, credentialProvider, Options.Create(new ServerRootOptions()), NullLogger<SqlConnectionFactory>.Instance);
+
+        var ex = await Assert.ThrowsAsync<CredentialNotConfiguredException>(
+            () => factory.OpenAsync(SqlEnvironment.Dev, CancellationToken.None));
+
+        Assert.Equal(ConnectionOperation.CredentialRetrieval, ex.Data[ConnectionOperationTag.DataKey]);
+    }
+
+    [Fact]
+    public async Task OpenAsync_EnvironmentNotAllowed_TagsExceptionWithEnvironmentResolutionOperation()
+    {
+        var registry = new EnvironmentRegistry(Options.Create(new ServerRootOptions
+        {
+            Environments = new(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Dev"] = new EnvironmentConfig { ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = true },
+            },
+        }));
+        var credentialProvider = new ThrowingCredentialProvider();
+        var factory = new SqlConnectionFactory(registry, credentialProvider, Options.Create(new ServerRootOptions()), NullLogger<SqlConnectionFactory>.Instance);
+
+        var ex = await Assert.ThrowsAsync<EnvironmentNotAllowedException>(
+            () => factory.OpenAsync(SqlEnvironment.Preprod, CancellationToken.None));
+
+        Assert.Equal(ConnectionOperation.EnvironmentResolution, ex.Data[ConnectionOperationTag.DataKey]);
     }
 
     /// <summary>

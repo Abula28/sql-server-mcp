@@ -43,7 +43,15 @@ public class EnvironmentToolsTests
             ConfiguredHostNameInCertificate: null,
             EncryptionVerified: false,
             CertificateValidationVerified: false,
-            SecurityWarnings: []);
+            SecurityWarnings: [],
+            ExceptionType: "Microsoft.Data.SqlClient.SqlException",
+            InnerExceptionTypes: [],
+            HResult: "0x80131904",
+            SqlErrorState: 1,
+            SqlErrorClass: 14,
+            SocketErrorCode: null,
+            NativeErrorCode: null,
+            Operation: ConnectionOperation.SqlConnectionOpen);
 
         diagnostics.Setup(d => d.DiagnoseAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>()))
             .ReturnsAsync(expected);
@@ -67,7 +75,7 @@ public class EnvironmentToolsTests
         var throttle = new RequestThrottle(Options.Create(new ServerRootOptions { MaxConcurrentRequests = 4 }));
 
         diagnostics.Setup(d => d.DiagnoseAsync(It.IsAny<SqlEnvironment>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new ConnectionDiagnosticResult(true, ConnectionDiagnosticCode.Success, null, null, "ok", "ok", [], [], true, false, null, true, true, []));
+            .ReturnsAsync(new ConnectionDiagnosticResult(true, ConnectionDiagnosticCode.Success, null, null, "ok", "ok", [], [], true, false, null, true, true, [], null, [], null, null, null, null, null, null));
 
         var tools = new EnvironmentTools(registry.Object, repository.Object, diagnostics.Object, permissionGate.Object, throttle, new ErrorSanitizer());
 

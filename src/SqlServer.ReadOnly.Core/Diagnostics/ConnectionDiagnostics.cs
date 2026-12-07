@@ -41,11 +41,48 @@ public enum ConnectionDiagnosticCode
 }
 
 /// <summary>
+/// The application-level operation that was in flight when a connection attempt failed.
+/// ADO.NET collapses network connect, TLS handshake, and SQL login into one
+/// SqlConnection.OpenAsync call with no separate hooks, so this cannot distinguish those three
+/// from the exception shape alone (see <see cref="ConnectionStage"/> for that best-effort
+/// classification instead). What CAN be known precisely is which of *our own* steps the
+/// exception came out of, because <see cref="SqlServer.ReadOnly.Infrastructure.Connections.SqlConnectionFactory"/>
+/// tags the exception with one of these values at the point it catches it — before any
+/// stage-guessing happens. "Unknown" is a deliberate fallback for an exception that reached this
+/// classifier without ever passing through that tagging (e.g. a direct unit-test exception).
+/// </summary>
+public enum ConnectionOperation
+{
+    Unknown,
+    EnvironmentResolution,
+    CredentialRetrieval,
+    ConnectionStringConstruction,
+    SqlConnectionConstruction,
+    SqlConnectionOpen,
+    PermissionValidation,
+}
+
+/// <summary>
+/// The <see cref="Exception.Data"/> key <see cref="SqlServer.ReadOnly.Infrastructure.Connections.SqlConnectionFactory"/>
+/// uses to tag which of its own steps threw, read back by
+/// <see cref="SqlServer.ReadOnly.Infrastructure.Diagnostics.ConnectionFailureClassifier"/>. Centralized here so
+/// the two sides of the tag can never drift apart.
+/// </summary>
+public static class ConnectionOperationTag
+{
+    public const string DataKey = "SqlServer.ReadOnly.Mcp.ConnectionOperation";
+}
+
+/// <summary>
 /// Structured, sanitized result of a staged connection diagnostic. Every field here is safe to
 /// return to an MCP caller and to log: no raw exception messages, no usernames/passwords, no
 /// connection strings, no server addresses. <see cref="SqlErrorNumber"/> is included because a
 /// bare SQL Server error NUMBER (e.g. 18456, 4060) is not sensitive on its own and is the single
-/// most useful piece of information for a DBA diagnosing the specific failure.
+/// most useful piece of information for a DBA diagnosing the specific failure. The same
+/// reasoning applies to <see cref="ExceptionType"/>/<see cref="InnerExceptionTypes"/> (a .NET
+/// type name, never a message), <see cref="HResult"/>, <see cref="SqlErrorState"/>,
+/// <see cref="SqlErrorClass"/>, <see cref="SocketErrorCode"/>, and <see cref="NativeErrorCode"/>
+/// — all are documented, non-sensitive diagnostic codes, never free-form text.
 ///
 /// The <c>Configured*</c> fields report what this environment's configuration SAYS, and the
 /// <c>*Verified</c> fields report what was actually OBSERVED during this specific attempt —
@@ -53,6 +90,10 @@ public enum ConnectionDiagnosticCode
 /// configured false" as "the certificate was actually validated this time." A field is null
 /// when the corresponding stage was never reached (e.g. after an InvalidConfiguration failure,
 /// there is no profile to report TLS configuration from at all).
+///
+/// <see cref="FailedStage"/> is null when the exception's shape did not match any recognized
+/// pattern — in that case this never pretends a later stage (TLS, SQL auth, ...) was reached or
+/// not reached; see <see cref="Operation"/> for what IS known in that situation.
 /// </summary>
 public sealed record ConnectionDiagnosticResult(
     bool Succeeded,
@@ -68,7 +109,15 @@ public sealed record ConnectionDiagnosticResult(
     string? ConfiguredHostNameInCertificate,
     bool EncryptionVerified,
     bool CertificateValidationVerified,
-    IReadOnlyList<string> SecurityWarnings);
+    IReadOnlyList<string> SecurityWarnings,
+    string? ExceptionType,
+    IReadOnlyList<string> InnerExceptionTypes,
+    string? HResult,
+    byte? SqlErrorState,
+    byte? SqlErrorClass,
+    string? SocketErrorCode,
+    int? NativeErrorCode,
+    ConnectionOperation? Operation);
 
 /// <summary>
 /// Pure, testable generation of the explicit security warnings a configuration implies,

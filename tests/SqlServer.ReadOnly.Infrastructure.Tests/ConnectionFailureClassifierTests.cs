@@ -169,6 +169,123 @@ public class ConnectionFailureClassifierTests
         Assert.Equal(ConnectionDiagnosticCode.UnknownConnectionFailure, code);
     }
 
+    /// <summary>
+    /// Regression test for the bug this investigation was asked to find: the fallback branch
+    /// used to return ConnectionStage.NetworkConnection for ANY unrecognized exception shape —
+    /// a confident-looking guess with no actual evidence behind it (no SQL error number, no
+    /// socket/timeout/certificate signal). A caller reading FailedStage=NetworkConnection would
+    /// reasonably conclude TLS and SQL authentication were never reached, which may well be
+    /// false. The stage must now come back null — "unknown" — whenever nothing in the signal
+    /// actually supports a specific stage.
+    /// </summary>
+    [Fact]
+    public void Classify_NoRecognizedSignal_ReturnsNullStage_NotNetworkConnection()
+    {
+        var (_, stage) = ConnectionFailureClassifier.ClassifyFromSignal(Signal());
+
+        Assert.Null(stage);
+    }
+
+    [Fact]
+    public void Classify_UnrecognizedSqlErrorNumber_ReturnsNullStage_NotNetworkConnection()
+    {
+        var (_, stage) = ConnectionFailureClassifier.ClassifyFromSignal(Signal(sqlErrorNumber: 999999));
+
+        Assert.Null(stage);
+    }
+
+    [Fact]
+    public void Classify_SocketExceptionFlag_StillReturnsNetworkConnection_BecauseThatIsActualEvidence()
+    {
+        // Contrast with the two tests above: when there IS supporting evidence (a real socket
+        // exception in the chain), NetworkConnection is the correct, evidence-backed stage —
+        // only the no-evidence fallback changed.
+        var (_, stage) = ConnectionFailureClassifier.ClassifyFromSignal(Signal(isSocket: true));
+
+        Assert.Equal(ConnectionStage.NetworkConnection, stage);
+    }
+
+    [Fact]
+    public void ExtractSignal_PopulatesExceptionTypeAndHResultHex()
+    {
+        var signal = ConnectionFailureClassifier.ExtractSignal(new InvalidOperationException("unrelated"));
+
+        Assert.Equal(typeof(InvalidOperationException).FullName, signal.ExceptionType);
+        Assert.NotNull(signal.HResultHex);
+        Assert.StartsWith("0x", signal.HResultHex);
+    }
+
+    [Fact]
+    public void ExtractSignal_WrappedException_PopulatesInnerExceptionTypesExcludingOuter()
+    {
+        var inner = new SocketException((int)SocketError.HostNotFound);
+        var outer = new InvalidOperationException("wrapper", inner);
+
+        var signal = ConnectionFailureClassifier.ExtractSignal(outer);
+
+        Assert.Equal(typeof(InvalidOperationException).FullName, signal.ExceptionType);
+        Assert.Contains(typeof(SocketException).FullName!, signal.InnerExceptionTypes!);
+        Assert.DoesNotContain(typeof(InvalidOperationException).FullName!, signal.InnerExceptionTypes!);
+    }
+
+    [Fact]
+    public void ExtractSignal_SocketException_PopulatesSocketErrorCode()
+    {
+        var signal = ConnectionFailureClassifier.ExtractSignal(new SocketException((int)SocketError.ConnectionRefused));
+
+        Assert.Equal(SocketError.ConnectionRefused, signal.SocketErrorCode);
+    }
+
+    [Fact]
+    public void ExtractSignal_Win32Exception_PopulatesNativeErrorCode()
+    {
+        var signal = ConnectionFailureClassifier.ExtractSignal(new System.ComponentModel.Win32Exception(1225, "connection refused"));
+
+        Assert.Equal(1225, signal.NativeErrorCode);
+    }
+
+    [Fact]
+    public void ExtractSignal_NoOperationTag_LeavesOperationNull()
+    {
+        var signal = ConnectionFailureClassifier.ExtractSignal(new InvalidOperationException("unrelated"));
+
+        Assert.Null(signal.Operation);
+    }
+
+    [Fact]
+    public void ExtractSignal_OperationTaggedViaExceptionData_IsReadBack()
+    {
+        var ex = new InvalidOperationException("boom");
+        ex.Data[ConnectionOperationTag.DataKey] = ConnectionOperation.SqlConnectionOpen;
+
+        var signal = ConnectionFailureClassifier.ExtractSignal(ex);
+
+        Assert.Equal(ConnectionOperation.SqlConnectionOpen, signal.Operation);
+    }
+
+    [Fact]
+    public void ExtractSignal_OperationTaggedOnInnerException_IsStillReadBack()
+    {
+        var inner = new InvalidOperationException("boom");
+        inner.Data[ConnectionOperationTag.DataKey] = ConnectionOperation.CredentialRetrieval;
+        var outer = new InvalidOperationException("wrapper", inner);
+
+        var signal = ConnectionFailureClassifier.ExtractSignal(outer);
+
+        Assert.Equal(ConnectionOperation.CredentialRetrieval, signal.Operation);
+    }
+
+    [Fact]
+    public void ExtractSignal_NeverLeaksTheOriginalExceptionMessageInAnyMetadataField()
+    {
+        var secret = "Server=prod-sql-01;User Id=sa;Password=SuperSecret123!;";
+        var signal = ConnectionFailureClassifier.ExtractSignal(new InvalidOperationException(secret));
+
+        Assert.DoesNotContain("SuperSecret123", signal.ExceptionType);
+        Assert.DoesNotContain("prod-sql-01", signal.ExceptionType);
+        Assert.All(signal.InnerExceptionTypes ?? [], t => Assert.DoesNotContain("SuperSecret123", t));
+    }
+
     [Fact]
     public void ExtractSignal_EnvironmentNotAllowedException_SetsFlag()
     {

@@ -113,6 +113,76 @@ public class ConnectionDiagnosticsServiceTests
         Assert.Equal(ConnectionDiagnosticCode.UnknownConnectionFailure, result.Code);
     }
 
+    /// <summary>
+    /// Regression test for the exact symptom reported in production: an exception shape the
+    /// classifier doesn't recognize must come back with FailedStage null (genuinely unknown),
+    /// never silently relabeled as NetworkConnection — and it must never claim TlsHandshake,
+    /// SqlAuthentication, DatabaseAccess, or PermissionValidation were "not reached" either,
+    /// since that would be an equally ungrounded claim in the other direction.
+    /// </summary>
+    [Fact]
+    public async Task DiagnoseAsync_UnrecognizedException_ReportsNullFailedStage_AndDoesNotClaimLaterStagesUnreached()
+    {
+        var (_, factory, _, service) = BuildHarness();
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("something unrelated"));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.Null(result.FailedStage);
+        Assert.Equal([ConnectionStage.ConfigurationResolution, ConnectionStage.CredentialResolution], result.StagesReached);
+        Assert.Empty(result.StagesNotReached);
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_FailureExposesSafeExceptionMetadata()
+    {
+        var (_, factory, _, service) = BuildHarness();
+        var ex = new InvalidOperationException("something unrelated");
+        ex.Data[ConnectionOperationTag.DataKey] = ConnectionOperation.SqlConnectionOpen;
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ThrowsAsync(ex);
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.Equal(typeof(InvalidOperationException).FullName, result.ExceptionType);
+        Assert.NotNull(result.HResult);
+        Assert.StartsWith("0x", result.HResult);
+        Assert.Equal(ConnectionOperation.SqlConnectionOpen, result.Operation);
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_FailureMetadata_NeverLeaksTheRawExceptionMessage()
+    {
+        var (_, factory, _, service) = BuildHarness();
+        var secret = "Server=prod-sql-01;User Id=sa;Password=SuperSecret123!;";
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException(secret));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.DoesNotContain("SuperSecret123", result.ExceptionType ?? string.Empty);
+        Assert.DoesNotContain("prod-sql-01", result.ExceptionType ?? string.Empty);
+        Assert.All(result.InnerExceptionTypes, t => Assert.DoesNotContain("SuperSecret123", t));
+        Assert.DoesNotContain("SuperSecret123", result.Summary);
+        Assert.DoesNotContain("SuperSecret123", result.Troubleshooting);
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_PassesThroughOperationTagSetByTheConnectionFactory()
+    {
+        // The real SqlConnectionFactory is what actually sets this tag (see
+        // SqlConnectionFactoryTests for that); this test only proves the diagnostics service
+        // forwards whatever operation tag arrives on the exception into the result unchanged.
+        var (_, factory, _, service) = BuildHarness();
+        var ex = new CredentialNotConfiguredException("Dev");
+        ex.Data[ConnectionOperationTag.DataKey] = ConnectionOperation.CredentialRetrieval;
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ThrowsAsync(ex);
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.Equal(ConnectionOperation.CredentialRetrieval, result.Operation);
+    }
+
     [Fact]
     public async Task DiagnoseAsync_ConnectionAndPermissionsSucceed_ReturnsSuccessWithAllStagesReached()
     {

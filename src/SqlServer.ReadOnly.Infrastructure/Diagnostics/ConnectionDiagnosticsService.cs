@@ -53,7 +53,7 @@ public sealed class ConnectionDiagnosticsService(
         {
             var signal = ConnectionFailureClassifier.ExtractSignal(ex);
             var (code, stage) = ConnectionFailureClassifier.ClassifyFromSignal(signal);
-            return Failure(code, stage, signal.SqlErrorNumber, profile);
+            return Failure(code, stage, signal, profile);
         }
 
         // Connection, TLS, SQL login, and database access all succeeded. Stage 7: permission
@@ -81,7 +81,15 @@ public sealed class ConnectionDiagnosticsService(
                 // validation failing afterward doesn't retroactively change that.
                 EncryptionVerified: profile.Encrypt,
                 CertificateValidationVerified: !profile.TrustServerCertificate,
-                SecurityWarnings: warnings);
+                SecurityWarnings: warnings,
+                ExceptionType: null,
+                InnerExceptionTypes: [],
+                HResult: null,
+                SqlErrorState: null,
+                SqlErrorClass: null,
+                SocketErrorCode: null,
+                NativeErrorCode: null,
+                Operation: ConnectionOperation.PermissionValidation);
         }
 
         return new ConnectionDiagnosticResult(
@@ -98,14 +106,42 @@ public sealed class ConnectionDiagnosticsService(
             ConfiguredHostNameInCertificate: profile.HostNameInCertificate,
             EncryptionVerified: profile.Encrypt,
             CertificateValidationVerified: !profile.TrustServerCertificate,
-            SecurityWarnings: warnings);
+            SecurityWarnings: warnings,
+            ExceptionType: null,
+            InnerExceptionTypes: [],
+            HResult: null,
+            SqlErrorState: null,
+            SqlErrorClass: null,
+            SocketErrorCode: null,
+            NativeErrorCode: null,
+            Operation: null);
     }
 
-    private static ConnectionDiagnosticResult Failure(ConnectionDiagnosticCode code, ConnectionStage failedStage, int? sqlErrorNumber, EnvironmentProfile? profile)
+    private static ConnectionDiagnosticResult Failure(ConnectionDiagnosticCode code, ConnectionStage? failedStage, ConnectionFailureSignal? signal, EnvironmentProfile? profile)
     {
-        var failedIndex = Array.IndexOf(AllStages, failedStage);
-        var reached = AllStages[..failedIndex];
-        var notReached = AllStages[(failedIndex + 1)..];
+        IReadOnlyList<ConnectionStage> reached;
+        IReadOnlyList<ConnectionStage> notReached;
+
+        if (failedStage is { } stage)
+        {
+            var failedIndex = Array.IndexOf(AllStages, stage);
+            reached = AllStages[..failedIndex];
+            notReached = AllStages[(failedIndex + 1)..];
+        }
+        else
+        {
+            // The exception's shape did not match any recognized pattern, so the stage it
+            // actually failed at is genuinely unknown — ADO.NET gives no way to tell
+            // NetworkConnection, TlsHandshake, SqlAuthentication, and DatabaseAccess apart from
+            // the outside once a single OpenAsync call has already thrown. Only claim the two
+            // stages we DO have positive evidence for: ConfigurationResolution (we have a
+            // profile) and CredentialResolution (CredentialNotConfiguredException/
+            // CredentialStoreAccessException are both classified in their own branches above and
+            // never reach this fallback). Everything from NetworkConnection onward is reported as
+            // neither reached nor not-reached — not guessed in either direction.
+            reached = [ConnectionStage.ConfigurationResolution, ConnectionStage.CredentialResolution];
+            notReached = [];
+        }
 
         // The connection attempt did not succeed, so even if Encrypt/TrustServerCertificate
         // are configured securely, we cannot claim either was actually VERIFIED this time —
@@ -115,7 +151,7 @@ public sealed class ConnectionDiagnosticsService(
             Succeeded: false,
             Code: code,
             FailedStage: failedStage,
-            SqlErrorNumber: sqlErrorNumber,
+            SqlErrorNumber: signal?.SqlErrorNumber,
             Summary: SummaryFor(code),
             Troubleshooting: ConnectionFailureClassifier.Troubleshooting(code),
             StagesReached: reached,
@@ -125,7 +161,15 @@ public sealed class ConnectionDiagnosticsService(
             ConfiguredHostNameInCertificate: profile?.HostNameInCertificate,
             EncryptionVerified: false,
             CertificateValidationVerified: false,
-            SecurityWarnings: profile is null ? [] : TlsSecurityWarnings.For(profile.Encrypt, profile.TrustServerCertificate));
+            SecurityWarnings: profile is null ? [] : TlsSecurityWarnings.For(profile.Encrypt, profile.TrustServerCertificate),
+            ExceptionType: signal?.ExceptionType,
+            InnerExceptionTypes: signal?.InnerExceptionTypes ?? [],
+            HResult: signal?.HResultHex,
+            SqlErrorState: signal?.SqlErrorState,
+            SqlErrorClass: signal?.SqlErrorClass,
+            SocketErrorCode: signal?.SocketErrorCode?.ToString(),
+            NativeErrorCode: signal?.NativeErrorCode,
+            Operation: signal?.Operation);
     }
 
     private static string SummaryFor(ConnectionDiagnosticCode code) => code switch

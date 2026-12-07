@@ -30,6 +30,20 @@ public class WindowsCredentialStoreTests : IDisposable
         Assert.Equal("synthetic-test-password-not-real", result.Value.Password);
     }
 
+    [Theory]
+    [InlineData("p@ss;w0rd=with&special'chars\"!<>")]
+    [InlineData("unicode-pässwörd-日本語-🔒")]
+    [InlineData("")]
+    public void WriteThenRead_RoundTripsPasswordsWithSpecialCharacters(string password)
+    {
+        _store.Write(_testKey, "synthetic-test-user", password);
+
+        var result = _store.TryRead(_testKey);
+
+        Assert.NotNull(result);
+        Assert.Equal(password, result.Value.Password);
+    }
+
     [Fact]
     public void Delete_RemovesCredential()
     {

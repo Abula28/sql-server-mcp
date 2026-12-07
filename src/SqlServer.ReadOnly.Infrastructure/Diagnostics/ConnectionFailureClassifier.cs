@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Net.Sockets;
 using Microsoft.Data.SqlClient;
 using SqlServer.ReadOnly.Core.Diagnostics;
@@ -13,6 +14,12 @@ namespace SqlServer.ReadOnly.Infrastructure.Diagnostics;
 /// on this struct, which makes it fully unit-testable with synthetic data — SqlException has
 /// no public constructor, so tests can never build a real one with a chosen error Number, but
 /// they can build a ConnectionFailureSignal directly to exercise every classification branch.
+///
+/// The metadata fields (everything from <see cref="SqlErrorState"/> onward) exist only to be
+/// surfaced back to the caller as safe diagnostic detail (see
+/// <see cref="SqlServer.ReadOnly.Core.Diagnostics.ConnectionDiagnosticResult"/>) — none of them
+/// drive classification branching, so they all default to null/empty and existing synthetic
+/// tests built from only the first nine positional values keep working unchanged.
 /// </summary>
 public sealed record ConnectionFailureSignal(
     int? SqlErrorNumber,
@@ -23,7 +30,15 @@ public sealed record ConnectionFailureSignal(
     bool IsCredentialNotConfigured,
     bool IsCredentialStoreAccessFailure,
     bool IsEnvironmentNotAllowed,
-    bool IsPermissionValidationFailure);
+    bool IsPermissionValidationFailure,
+    byte? SqlErrorState = null,
+    byte? SqlErrorClass = null,
+    SocketError? SocketErrorCode = null,
+    int? NativeErrorCode = null,
+    ConnectionOperation? Operation = null,
+    string? ExceptionType = null,
+    IReadOnlyList<string>? InnerExceptionTypes = null,
+    string? HResultHex = null);
 
 /// <summary>
 /// Classifies a connection failure into one of the fixed <see cref="ConnectionDiagnosticCode"/>
@@ -46,21 +61,60 @@ public static class ConnectionFailureClassifier
     public static ConnectionFailureSignal ExtractSignal(Exception exception)
     {
         var sqlErrorNumber = (int?)null;
+        byte? sqlErrorState = null;
+        byte? sqlErrorClass = null;
         var isSocket = false;
+        SocketError? socketErrorCode = null;
+        int? nativeErrorCode = null;
         var isCertTrust = false;
         var isCertName = false;
         var isTimeout = exception is TimeoutException or OperationCanceledException;
+        ConnectionOperation? operation = null;
+        var hResultHex = (string?)null;
+        var innerTypes = new List<string>();
 
+        var isFirst = true;
         for (Exception? current = exception; current is not null; current = current.InnerException)
         {
+            if (!isFirst)
+            {
+                innerTypes.Add(current.GetType().FullName ?? current.GetType().Name);
+            }
+
+            isFirst = false;
+
+            if (operation is null
+                && current.Data.Contains(ConnectionOperationTag.DataKey)
+                && current.Data[ConnectionOperationTag.DataKey] is ConnectionOperation taggedOperation)
+            {
+                operation = taggedOperation;
+            }
+
+            // Report the first (outermost) non-zero HResult encountered — that is the most
+            // specific actionable one in practice, since wrapping exceptions thrown by our own
+            // code (e.g. a plain Exception from a failed Dispose) typically carry the generic
+            // COR_E_EXCEPTION value rather than a real HRESULT.
+            if (hResultHex is null && current.HResult != 0)
+            {
+                hResultHex = "0x" + unchecked((uint)current.HResult).ToString("X8");
+            }
+
             if (current is SqlException sqlEx)
             {
                 sqlErrorNumber ??= sqlEx.Number;
+                sqlErrorState ??= sqlEx.State;
+                sqlErrorClass ??= sqlEx.Class;
             }
 
-            if (current is SocketException)
+            if (current is SocketException socketEx)
             {
                 isSocket = true;
+                socketErrorCode ??= socketEx.SocketErrorCode;
+            }
+
+            if (current is Win32Exception win32Ex)
+            {
+                nativeErrorCode ??= win32Ex.NativeErrorCode;
             }
 
             // Deliberately keyed off Exception.HResult rather than Win32Exception.ErrorCode:
@@ -99,10 +153,18 @@ public static class ConnectionFailureClassifier
             exception is CredentialNotConfiguredException,
             exception is CredentialStoreAccessException,
             exception is EnvironmentNotAllowedException,
-            exception is PermissionValidationFailedException);
+            exception is PermissionValidationFailedException,
+            sqlErrorState,
+            sqlErrorClass,
+            socketErrorCode,
+            nativeErrorCode,
+            operation,
+            exception.GetType().FullName ?? exception.GetType().Name,
+            innerTypes,
+            hResultHex);
     }
 
-    public static (ConnectionDiagnosticCode Code, ConnectionStage Stage) ClassifyFromSignal(ConnectionFailureSignal signal)
+    public static (ConnectionDiagnosticCode Code, ConnectionStage? Stage) ClassifyFromSignal(ConnectionFailureSignal signal)
     {
         if (signal.IsEnvironmentNotAllowed)
         {
@@ -169,7 +231,14 @@ public static class ConnectionFailureClassifier
             return (ConnectionDiagnosticCode.NetworkFailure, ConnectionStage.NetworkConnection);
         }
 
-        return (ConnectionDiagnosticCode.UnknownConnectionFailure, ConnectionStage.NetworkConnection);
+        // No recognized pattern matched. Previously this defaulted to NetworkConnection, which
+        // was a confident-looking guess the evidence never actually supported — an exception
+        // with no SQL error number, no socket/timeout/certificate shape could just as easily
+        // have come from the TLS handshake or SQL login. Report the stage as unknown rather
+        // than silently claiming NetworkConnection; callers should rely on Operation (which of
+        // our OWN steps the exception came out of, tagged at the throw site) for whatever can
+        // actually be said with evidence in this situation.
+        return (ConnectionDiagnosticCode.UnknownConnectionFailure, null);
     }
 
     public static string Troubleshooting(ConnectionDiagnosticCode code) => code switch
