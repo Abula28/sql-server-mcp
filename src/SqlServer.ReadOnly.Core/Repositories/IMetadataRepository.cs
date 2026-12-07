@@ -11,8 +11,6 @@ public interface IMetadataRepository
 {
     Task<DatabaseInfo> GetDatabaseInfoAsync(SqlEnvironment environment, CancellationToken cancellationToken);
 
-    Task<ConnectionCheckResult> CheckConnectionAsync(SqlEnvironment environment, CancellationToken cancellationToken);
-
     Task<PagedResult<ProcedureSummary>> ListProceduresAsync(SqlEnvironment environment, string? schemaFilter, PaginationRequest pagination, CancellationToken cancellationToken);
 
     Task<PagedResult<ProcedureSummary>> SearchProceduresAsync(SqlEnvironment environment, string namePattern, PaginationRequest pagination, CancellationToken cancellationToken);

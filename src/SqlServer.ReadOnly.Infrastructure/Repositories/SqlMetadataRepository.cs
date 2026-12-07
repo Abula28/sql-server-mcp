@@ -106,26 +106,6 @@ public sealed partial class SqlMetadataRepository(ISqlConnectionFactory connecti
             reader.GetString(4));
     }
 
-    public async Task<ConnectionCheckResult> CheckConnectionAsync(SqlEnvironment environment, CancellationToken cancellationToken)
-    {
-        var warnings = new List<string>();
-        bool connected;
-        bool encrypted = false;
-
-        try
-        {
-            await using var connection = await connectionFactory.OpenAsync(environment, cancellationToken).ConfigureAwait(false);
-            connected = connection.State == ConnectionState.Open;
-            encrypted = true; // factory enforces Encrypt=true, TrustServerCertificate=false before open succeeds
-        }
-        catch (Exception)
-        {
-            return new ConnectionCheckResult(false, false, false, false, ["Connection could not be established."]);
-        }
-
-        return new ConnectionCheckResult(connected, encrypted, true, false, warnings);
-    }
-
     private static SchemaObjectRef ValidateRef(string schema, string name)
     {
         if (!Validation.IsValidIdentifier(schema))

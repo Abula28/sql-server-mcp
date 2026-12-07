@@ -1,5 +1,31 @@
 # Known limitations
 
+## Connection diagnostics (`check_connection`)
+
+`ConnectionDiagnosticsService` classifies connection failures by inspecting the shape of
+whatever exception `SqlConnection.OpenAsync` threw (exception type, inner-exception chain,
+HResult, and `SqlException.Number`). This is inherently best-effort:
+
+- ADO.NET does not expose network-connect, TLS-handshake, SQL-login, and database-access as
+  separately awaitable steps — they all happen inside one `OpenAsync` call. The reported
+  `FailedStage` is the classifier's best guess at which of those four sub-steps actually
+  failed, not a direct observation.
+- Certificate failures (`UntrustedCertificate`, `CertificateHostnameMismatch`) are detected by
+  matching specific, well-known Windows CryptoAPI HRESULTs
+  (`CERT_E_UNTRUSTEDROOT`/`CERT_E_EXPIRED`/`CERT_E_CN_NO_MATCH`) found anywhere in the
+  exception's inner-exception chain. A TLS failure that doesn't surface one of those exact
+  HRESULTs (e.g. a driver version that wraps the detail differently) falls back to
+  `UnknownConnectionFailure` rather than a possibly-wrong specific category — this server
+  always prefers an honest "unknown" over a confident guess the evidence doesn't support.
+- SQL error number ranges used for `NetworkFailure`/`ConnectionTimeout` classification
+  (`-1`, `2`, `53`, `10060`, `-2`) are common, observed values, not an exhaustive or
+  version-guaranteed list from Microsoft.
+- A diagnostic result's `SqlErrorNumber` is only populated when the failure came from a real
+  `SqlException`; failures classified from an `EnvironmentNotAllowedException`,
+  `CredentialNotConfiguredException`, `CredentialStoreAccessException`, or
+  `PermissionValidationFailedException` never reach SQL Server at all, so there is no SQL
+  error number to report for those categories by definition.
+
 ## Dependency metadata (`get_dependencies`, `get_referencing_objects`)
 
 Backed by `sys.sql_expression_dependencies`, which SQL Server itself documents as incomplete:

@@ -142,13 +142,6 @@ public sealed record DefinitionSearchHit(
     string ObjectType,
     string Snippet);
 
-public sealed record ConnectionCheckResult(
-    bool Connected,
-    bool EncryptionEnabled,
-    bool CertificateValidated,
-    bool PermissionsValidated,
-    IReadOnlyList<string> Warnings);
-
 public sealed record ProcedureComparisonResult(
     string Schema,
     string Name,

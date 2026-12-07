@@ -2,12 +2,14 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using SqlServer.ReadOnly.Core.Diagnostics;
 using SqlServer.ReadOnly.Core.Repositories;
 using SqlServer.ReadOnly.Core.Security;
 using SqlServer.ReadOnly.Infrastructure.Concurrency;
 using SqlServer.ReadOnly.Infrastructure.Configuration;
 using SqlServer.ReadOnly.Infrastructure.Connections;
 using SqlServer.ReadOnly.Infrastructure.Credentials;
+using SqlServer.ReadOnly.Infrastructure.Diagnostics;
 using SqlServer.ReadOnly.Infrastructure.Repositories;
 using SqlServer.ReadOnly.Infrastructure.Security;
 using SqlServer.ReadOnly.Mcp.Tools;
@@ -52,6 +54,7 @@ builder.Services.AddSingleton<IPermissionValidator, PermissionValidator>();
 builder.Services.AddSingleton<IPermissionGate, PermissionGate>();
 builder.Services.AddSingleton<IMetadataRepository, SqlMetadataRepository>();
 builder.Services.AddSingleton<IProcedureComparer, ProcedureComparer>();
+builder.Services.AddSingleton<IConnectionDiagnosticsService, ConnectionDiagnosticsService>();
 builder.Services.AddSingleton<RequestThrottle>();
 
 builder.Services

@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using SqlServer.ReadOnly.Core.Security;
 
 namespace SqlServer.ReadOnly.Infrastructure.Credentials;
 
@@ -13,6 +14,7 @@ public sealed class WindowsCredentialStore
 {
     private const int CRED_TYPE_GENERIC = 1;
     private const int CRED_PERSIST_LOCAL_MACHINE = 2;
+    private const int ERROR_NOT_FOUND = 1168;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct CREDENTIAL
@@ -46,15 +48,25 @@ public sealed class WindowsCredentialStore
     private static string TargetFor(string credentialKey) => $"SqlServer.ReadOnly.Mcp:{credentialKey}";
 
     /// <summary>
-    /// Reads a previously provisioned credential. Returns null if none is configured —
-    /// callers must treat that as "not configured", never substitute a default.
+    /// Reads a previously provisioned credential. Returns null if nothing is provisioned
+    /// under this key (ERROR_NOT_FOUND) — callers must treat that as "not configured", never
+    /// substitute a default. Throws <see cref="CredentialStoreAccessException"/> (carrying
+    /// only the Win32 error code, never a message) if the read failed for any OTHER reason —
+    /// e.g. the credential subsystem itself rejected the call — which is a distinct failure
+    /// mode from "nothing is there" and should be diagnosed differently.
     /// </summary>
     public (string UserName, string Password)? TryRead(string credentialKey)
     {
         var target = TargetFor(credentialKey);
         if (!CredReadW(target, CRED_TYPE_GENERIC, 0, out var ptr))
         {
-            return null;
+            var error = Marshal.GetLastWin32Error();
+            if (error == ERROR_NOT_FOUND)
+            {
+                return null;
+            }
+
+            throw new CredentialStoreAccessException(error);
         }
 
         byte[]? passwordBytes = null;

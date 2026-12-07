@@ -138,9 +138,26 @@ and/or Preprod, verify from within Claude Code:
 
 > Use the `check_connection` tool for environment "Dev".
 
-Expected: `Connected: true`, `EncryptionEnabled: true`, `PermissionsValidated: true`, no
-findings. If `PermissionsValidated` is `false`, stop and show the DBA the findings before
-doing anything else with that environment.
+Expected on success: `Succeeded: true`, `Code: "Success"`, all seven stages (configuration
+resolution, credential resolution, network connection, TLS handshake, SQL authentication,
+database access, permission validation) listed under `StagesReached`, nothing under
+`StagesNotReached`.
+
+If it fails, the result tells you exactly where: `Code` is one of `CredentialKeyNotFound`,
+`CredentialRetrievalFailure`, `InvalidConfiguration`, `NetworkFailure`, `ConnectionTimeout`,
+`SqlAuthenticationFailure`, `DatabaseAccessDenied`, `UntrustedCertificate`,
+`CertificateHostnameMismatch`, `PermissionValidationFailure`, or `UnknownConnectionFailure`.
+`FailedStage` names the stage that failed, `StagesReached` lists what already succeeded
+before it, `StagesNotReached` lists what was never attempted (so you never confuse "this
+step failed validation" with "this step was never reached"), `SqlErrorNumber` gives the raw
+SQL Server error number where one is available (e.g. `18456` for a login failure), and
+`Troubleshooting` gives a concrete next step. None of these fields ever contain a raw
+exception message, username, password, connection string, or server address — if you need
+more than the structured result provides, that's by design; escalate to a DBA with the
+`Code`/`FailedStage`/`SqlErrorNumber` rather than trying to get more detail out of the tool.
+
+If `Code` is `PermissionValidationFailure`, stop and show the DBA the findings in `Summary`
+before doing anything else with that environment.
 
 ## 8. Test individual metadata tools
 

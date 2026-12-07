@@ -39,6 +39,15 @@ public class ErrorSanitizerTests
     }
 
     [Fact]
+    public void Sanitize_CredentialStoreAccessException_ReturnsSafeWin32ErrorOnly()
+    {
+        var result = _sanitizer.Sanitize(new CredentialStoreAccessException(5));
+
+        Assert.Equal("credential_retrieval_failure", result.Category);
+        Assert.Contains("5", result.Message);
+    }
+
+    [Fact]
     public void Sanitize_OperationCanceled_MapsToTimeoutCategory()
     {
         var result = _sanitizer.Sanitize(new OperationCanceledException());

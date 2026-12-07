@@ -23,6 +23,20 @@ public sealed class CredentialNotConfiguredException(string environmentName)
     : Exception($"No credential is configured for environment '{environmentName}'. Run the Setup utility manually to provision one.");
 
 /// <summary>
+/// Raised when the OS-protected credential store itself could not be read — distinct from
+/// <see cref="CredentialNotConfiguredException"/> (nothing provisioned under that key, a
+/// configuration problem) versus this (the store was reachable but reading it failed for some
+/// other reason, e.g. the credential subsystem rejected the read). <paramref name="win32Error"/>
+/// is a Win32 error code only — never a message, since Win32 error text can occasionally echo
+/// back part of the request.
+/// </summary>
+public sealed class CredentialStoreAccessException(int win32Error)
+    : Exception($"Windows Credential Manager read failed (Win32 error {win32Error}).")
+{
+    public int Win32Error { get; } = win32Error;
+}
+
+/// <summary>
 /// Administrator-controlled, allowlisted connection target for one environment. These values
 /// come only from the server's own configuration file — never from MCP caller input — so a
 /// caller can never redirect the server at an arbitrary host or database.
