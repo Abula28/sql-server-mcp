@@ -16,7 +16,10 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Must stay false: Microsoft.Data.SqlClient does not support globalization-invariant
+         mode (Microsoft-confirmed) and throws NotSupportedException from SqlConnection.OpenAsync
+         when it is enabled. See ConnectionDiagnosticsServiceTests for the regression test. -->
+    <InvariantGlobalization>false</InvariantGlobalization>
   </PropertyGroup>
 
   <ItemGroup>
