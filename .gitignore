@@ -1,0 +1,30 @@
+## .NET
+bin/
+obj/
+publish/
+*.user
+*.suo
+.vs/
+.idea/
+
+## Test results
+TestResults/
+
+## Logs from ad-hoc manual runs
+*.log
+
+## Local, developer-specific overrides — never committed. See README.md "Local
+## configuration overrides". These never contain credentials either; secrets still only
+## ever come from Windows Integrated Auth or Windows Credential Manager.
+appsettings.Local.json
+appsettings.*.Local.json
+appsettings.*.local.json
+.env
+.env.*
+
+## Claude Code local settings (machine-specific permissions/hooks, not project policy)
+.claude/settings.local.json
+
+## OS
+.DS_Store
+Thumbs.db
