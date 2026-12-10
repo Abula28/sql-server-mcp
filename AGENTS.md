@@ -1,0 +1,37 @@
+# AGENTS.md — SqlServer.Mcp
+
+This file governs any AI agent (not only Claude Code) working inside this repository. It
+mirrors the rules in `CLAUDE.md`; if the two ever disagree, treat that as a bug and reconcile
+them rather than picking one.
+
+## Permanent Git workflow (applies to every future session)
+
+This repository uses a permanent feature-branch and pull-request workflow. There is no
+exception for "small" changes.
+
+1. **Never commit or push directly to `main`.** Before starting any work: check `git status`
+   for uncommitted changes, confirm the current branch, `git fetch origin`, and branch from an
+   up-to-date `main`.
+2. **Create a descriptively named feature branch per logical unit of work**:
+   `feature/<name>`, `fix/<bug-description>`, `refactor/<description>`, `docs/<description>`,
+   or `chore/<description>`. Do not stack a new feature on an unmerged branch without calling
+   out that dependency explicitly to the user.
+3. **Commit using Conventional Commits**, with logically separated commits — do not mix
+   unrelated changes into one commit. Never commit credentials, local configuration
+   (`appsettings.*.Local.json`), generated secrets, or internal infrastructure details.
+4. **Run `dotnet build` and `dotnet test` (all green) before opening a pull request.**
+5. **Push the feature branch and open a pull request targeting `main`**, with a title and a
+   description covering implementation details, test results, security implications,
+   configuration changes, and migration instructions where relevant.
+6. **Never force-push, never merge your own pull request, and never discard unrelated local
+   changes.** A human reviews and merges every pull request into `main`.
+7. **Renaming the GitHub repository itself is a separate, deliberate decision for the
+   repository owner** — do not do this as part of any code change.
+
+## Non-negotiable security rules
+
+See `CLAUDE.md` for the full list (no credential-accepting tool, no dynamic SQL/arbitrary SQL
+execution, no `Production` environment, no running DBA scripts or the Setup utility against
+real systems, stdout reserved for MCP protocol frames, mandatory permission inspection,
+full test suite before considering any change complete). `docs/SECURITY.md` and
+`docs/LIMITATIONS.md` have the detailed security model and known gaps.

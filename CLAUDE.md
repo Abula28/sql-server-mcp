@@ -1,4 +1,4 @@
-# CLAUDE.md — SqlServer.ReadOnly.Mcp
+# CLAUDE.md — SqlServer.Mcp
 
 This file governs any AI agent (Claude Code or otherwise) working **inside this repository**
 (building, testing, or extending the MCP server itself). It is not the file meant for your
@@ -8,8 +8,8 @@ This file governs any AI agent (Claude Code or otherwise) working **inside this 
 
 1. **Never add a tool, resource, or code path that accepts a credential, connection string,
    or password as input.** Credentials come only from Windows Integrated Authentication or
-   Windows Credential Manager (via `SqlServer.ReadOnly.Infrastructure.Credentials`), read
-   only by `SqlServer.ReadOnly.Setup` (the manual provisioning utility) and
+   Windows Credential Manager (via `SqlServer.Mcp.Infrastructure.Credentials`), read
+   only by `SqlServer.Mcp.Setup` (the manual provisioning utility) and
    `WindowsCredentialProvider` (read-only, used by the running MCP server).
 2. **Never add `EXEC`/`EXECUTE`, dynamic SQL, or any tool that lets a caller supply arbitrary
    SQL text.** Every repository method maps to exactly one fixed, parameterized SQL
@@ -17,15 +17,15 @@ This file governs any AI agent (Claude Code or otherwise) working **inside this 
    project.
 3. **Never add a `Production` (or equivalent) value to `SqlEnvironment`.** The enum has
    exactly two members: `Dev`, `Preprod`. This is enforced by `SqlEnvironmentParser` and
-   covered by tests in `SqlServer.ReadOnly.Core.Tests`.
+   covered by tests in `SqlServer.Mcp.Core.Tests`.
 4. **Never run `scripts/dba-setup-template.sql` or any DBA script against a real database.**
    These are reviewed-by-a-human-DBA templates only.
-5. **Never run `SqlServer.ReadOnly.Setup` with real credentials during development.** Tests
+5. **Never run `SqlServer.Mcp.Setup` with real credentials during development.** Tests
    and local runs must use synthetic/fake credentials only (see
    `WindowsCredentialStoreTests`, which uses a disposable, randomly-named test key).
 6. **Keep stdout clean.** The MCP server communicates over stdio; stdout must carry only
    JSON-RPC frames. All logging goes through `ILogger` configured to write to stderr
-   (`Program.cs`). Do not add `Console.WriteLine` calls to the `SqlServer.ReadOnly.Mcp`
+   (`Program.cs`). Do not add `Console.WriteLine` calls to the `SqlServer.Mcp`
    project.
 7. **Before adding a new metadata tool**, confirm it reads from `sys.*` catalog views only,
    takes caller input exclusively as validated, parameterized arguments, and returns bounded,
@@ -40,6 +40,32 @@ This file governs any AI agent (Claude Code or otherwise) working **inside this 
    behavior** to make a test pass or a feature more convenient. If a test is failing because
    validation correctly rejects bad input, fix the input, not the validation.
 
+## Permanent Git workflow (applies to every future session)
+
+This repository uses a permanent feature-branch and pull-request workflow. There is no
+exception for "small" changes.
+
+1. **Never commit or push directly to `main`.** Before starting any work: check
+   `git status` for uncommitted changes, confirm the current branch, `git fetch origin`, and
+   branch from an up-to-date `main`.
+2. **Create a descriptively named feature branch per logical unit of work**:
+   `feature/<name>`, `fix/<bug-description>`, `refactor/<description>`, `docs/<description>`,
+   or `chore/<description>`. Do not stack a new feature on an unmerged branch without calling
+   out that dependency explicitly to the user.
+3. **Commit using Conventional Commits**, with logically separated commits — do not mix
+   unrelated changes (e.g. a rename and a new feature) into one commit. Never commit
+   credentials, local configuration (`appsettings.*.Local.json`), generated secrets, or
+   internal infrastructure details.
+4. **Run `dotnet build` and `dotnet test` (all green) before opening a pull request.**
+5. **Push the feature branch and open a pull request targeting `main`**, with a title and a
+   description covering implementation details, test results, security implications,
+   configuration changes, and migration instructions where relevant.
+6. **Never force-push, never merge your own pull request, and never discard unrelated local
+   changes.** A human reviews and merges every pull request into `main`.
+7. **Renaming the GitHub repository itself is a separate, deliberate decision for the
+   repository owner** — do not do this as part of any code change. The current remote is
+   `Abula28/sql-server-readonly-mcp`; document (don't perform) any suggested rename.
+
 ## Useful context
 
 - `docs/SECURITY.md` — the security model and threat model this server is built against.
@@ -47,3 +73,6 @@ This file governs any AI agent (Claude Code or otherwise) working **inside this 
   granularity, redaction coverage).
 - `scripts/dba-setup-template.sql` — the only sanctioned way a database principal gets
   created for this server, and it requires manual DBA review and execution.
+- This project was renamed from `SqlServer.ReadOnly.*` / `sql-server-readonly-mcp` to
+  `SqlServer.Mcp.*` / `sql-server-mcp` — see README.md "Migrating an existing installation"
+  for compatibility notes (Windows Credential Manager entries are unaffected).
