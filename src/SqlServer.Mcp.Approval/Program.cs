@@ -22,6 +22,16 @@ using SqlServer.Mcp.Infrastructure.Configuration;
 //
 // This utility NEVER connects to a database, NEVER executes the proposed script, and NEVER
 // accepts or needs a database credential.
+//
+// WHAT THIS UTILITY DOES NOT DO: it does not authenticate the person running it. The identity
+// you type below (approver/operator name) is free-text, recorded as-is into the audit log —
+// there is no Windows identity check, no Active Directory/SSO lookup, and nothing here
+// verifies that the text you typed is actually who is sitting at the keyboard, or that that
+// person is authorized to approve this specific proposal. Running this executable proves only
+// that a human (not an AI, not an MCP tool call) was directly involved — it is NOT an
+// authorization control for WHO that human is. If your organization needs that guarantee,
+// supply it yourself (e.g. restrict who can log into the machine/account this runs under). See
+// docs/SECURITY.md "Approval utility identity and authorization boundary".
 // ---------------------------------------------------------------------------------------
 
 Console.WriteLine("SqlServer.Mcp — Manual Change Proposal Approval Utility");
@@ -29,6 +39,10 @@ Console.WriteLine("=============================================================
 Console.WriteLine();
 Console.WriteLine("This tool must be run manually by a human, in a trusted terminal.");
 Console.WriteLine("It is never invoked by Claude Code or the MCP server, and it never executes SQL.");
+Console.WriteLine();
+Console.WriteLine("NOTE: the identity you enter below is self-reported and NOT independently");
+Console.WriteLine("authenticated by this tool. It proves a human ran this executable directly,");
+Console.WriteLine("not who that human is or that they were authorized to approve this proposal.");
 Console.WriteLine();
 
 var configuration = new ConfigurationBuilder()
@@ -128,16 +142,25 @@ static async Task ListAsync(FileChangeProposalStore store)
     var environment = PromptEnvironment();
     if (environment is null) return;
 
-    var list = await store.ListAsync(environment.Value, statusFilter: null, CancellationToken.None);
-    if (list.Count == 0)
+    var result = await store.ListAsync(environment.Value, statusFilter: null, CancellationToken.None);
+    if (result.Proposals.Count == 0)
     {
         Console.WriteLine("No proposals found.");
-        return;
     }
 
-    foreach (var p in list)
+    foreach (var p in result.Proposals)
     {
         Console.WriteLine($"  {p.Id}  [{p.Status}]  {p.DatabaseName}  created {p.CreatedAtUtc:u}  purpose: {Truncate(p.Purpose)}");
+    }
+
+    if (result.OmittedCount > 0)
+    {
+        Console.WriteLine();
+        Console.WriteLine($"WARNING: this listing is INCOMPLETE — {result.OmittedCount} proposal(s) could not be shown:");
+        foreach (var reason in result.OmittedReasons)
+        {
+            Console.WriteLine($"  {reason}");
+        }
     }
 }
 
@@ -204,7 +227,7 @@ static async Task DecideAsync(FileChangeProposalStore store, ApprovalDecision de
     Console.Write($"Type the script checksum EXACTLY to confirm you are {decision} this exact content ('{proposal.ScriptChecksumHex}'): ");
     var confirmedChecksum = Console.ReadLine()?.Trim();
 
-    Console.Write("Your identity (name or Windows account) for the audit record: ");
+    Console.Write("Your identity (self-reported, NOT authenticated - for the audit record only): ");
     var approver = Console.ReadLine()?.Trim();
     if (string.IsNullOrWhiteSpace(approver))
     {
@@ -231,7 +254,7 @@ static async Task HandoffAsync(FileChangeProposalStore store)
     var id = PromptProposalId();
     if (id is null) return;
 
-    Console.Write("Your identity (name or Windows account) for the audit record: ");
+    Console.Write("Your identity (self-reported, NOT authenticated - for the audit record only): ");
     var operatorIdentity = Console.ReadLine()?.Trim();
     if (string.IsNullOrWhiteSpace(operatorIdentity))
     {

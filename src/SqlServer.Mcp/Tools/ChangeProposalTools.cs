@@ -70,8 +70,8 @@ public sealed class ChangeProposalTools(
     }
 
     [McpServerTool(Name = "list_change_proposals")]
-    [Description("Lists change proposals for an environment, optionally filtered by status (Draft, PendingReview, PendingApproval, Approved, Rejected, Expired, Cancelled, HandedOff).")]
-    public async Task<IReadOnlyList<ScriptProposal>> ListChangeProposals(
+    [Description("Lists change proposals for an environment, optionally filtered by status (Draft, PendingReview, PendingApproval, Approved, Rejected, Expired, Cancelled, HandedOff). The result's OmittedCount/OmittedReasons explicitly report any proposal that could not be included (a corrupted record, or one temporarily locked by a concurrent operation) — a zero OmittedCount means the listing is complete; a non-zero one is never silently hidden.")]
+    public async Task<ProposalListResult> ListChangeProposals(
         [Description(ToolSupport.EnvironmentDescription)] string environment,
         [Description("Optional exact status name to filter by. Null returns proposals in every status.")] string? statusFilter,
         CancellationToken cancellationToken)
