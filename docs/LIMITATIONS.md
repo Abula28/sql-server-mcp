@@ -118,18 +118,62 @@ access exists that the current role/permission checks don't cover, neither `Meta
 would have missed. The real safety boundary for both non-default policies is architectural
 (this server only ever issues its own fixed metadata queries), not the permission inspection.
 
-## Capability model (`CapabilityAuthorizer`) — authorization, not a feature
+## Capability model (`CapabilityAuthorizer`) — authorization, not an execution guarantee
 
-`ApprovedChanges` grants the `ChangePreparation` capability through `CapabilityAuthorizer`, but
-as of this phase **no MCP tool exists that reads, checks, or acts on that grant.** It is pure
-authorization-architecture groundwork for a future change-management phase. Concretely:
+`ApprovedChanges` grants the `ChangePreparation` capability through `CapabilityAuthorizer`, and
+as of this phase that capability IS exercised by `ChangeProposalTools` (create/get/list/submit
+for review/complete review/cancel a change proposal, plus reading its audit log). Granting this
+capability is still only an authorization decision, never an execution guarantee or a
+convenience that skips human review:
 
-- Configuring `ApprovedChanges` today changes `check_connection`'s reported
-  `AvailableCapabilities`/`ChangePreparationPermitted` fields and adds an explicit security
-  warning — it changes nothing else observable about the server's behavior. The set of callable
-  MCP tools (verified by `ToolInventoryTests`) is identical across all three policies.
-- A future phase that adds change-preparation tools must still independently enforce the
-  existing restrictions (no arbitrary SQL execution, no automatic database mutation, mandatory
-  human approval before any handoff to a deployment mechanism) — `CapabilityAuthorizer` granting
-  `ChangePreparation` is a necessary precondition for such a tool to act, never a substitute for
-  those restrictions.
+- The set of MCP tools callable under `ApprovedChanges` is strictly larger than under
+  `Strict`/`MetadataOnly` (the seven `*_change_proposal*` tools), but none of them — under any
+  policy — can execute SQL, approve, reject, or deploy anything. `ToolInventoryTests` asserts
+  this both by exact tool-name enumeration and by forbidden-fragment matching
+  (`approve`, `reject`, `deploy`, `handoff`, `execute`).
+- A failed permission inspection, or `Strict`/`MetadataOnly`, blocks every change-proposal tool
+  identically to how it blocks metadata tools — `ChangePreparation` is never granted as a
+  side-effect of some other check succeeding; it is checked explicitly via
+  `IPermissionGate.EnsureCapabilityAsync` on every call.
+- The approval/rejection/handoff decision is architecturally unreachable from any MCP tool — see
+  `docs/SECURITY.md` "Approval workflow and the approver-impersonation boundary." This is a
+  structural property (a separate interface, never registered in the MCP host's DI container,
+  consumed only by a separate executable), not a convention that a future tool could
+  accidentally violate without failing `NoToolTypeClass_DependsOnTheApprovalRecorder`.
+
+## Change-proposal lifecycle and persistence
+
+- **Local file storage, not a database table.** `FileChangeProposalStore` persists proposals
+  and their audit trail as JSON under a configured directory, guarded by a single in-process
+  semaphore. This is adequate for a single developer's local workflow tool; it is not a
+  high-concurrency or multi-writer-safe store, and nothing in this project claims otherwise.
+- **The MCP server and the `SqlServer.Mcp.Approval` utility are separate processes** that must
+  be configured with the *same* `ChangeProposalsDirectory` to see each other's proposals — this
+  is an operational requirement (see README.md), not something this server can verify or
+  enforce automatically; a misconfigured path produces a silently empty-seeming proposal list,
+  not an error, because from that process's point of view the directory genuinely has nothing
+  in it yet.
+- **Expiry is computed on read, not by a background job.** A proposal that should have expired
+  will not visibly change status until the next time it is read (`get_change_proposal`,
+  `list_change_proposals`, or an approval-utility action) — there is no scheduled process in
+  this project that proactively expires proposals in the background.
+- **No cross-environment or cross-database portability check.** Nothing validates that
+  `DatabaseName` on a proposal actually matches the environment's configured `DatabaseName` in
+  `appsettings.json` — the proposal's `DatabaseName` is free-text supplied by whoever calls
+  `create_change_proposal`, for human-readable identification only.
+- **The in-process semaphore does not protect against a concurrent cross-process write.** The
+  MCP server and `SqlServer.Mcp.Approval` are two separate processes, each independently
+  read-modify-writing the same proposal file; if both act on the same proposal at nearly the
+  same instant (e.g. the MCP server cancels a proposal at the same moment a human records an
+  approval for it), whichever write lands last on disk wins, silently discarding the other.
+  Given this is a low-frequency, human-paced workflow this is an accepted residual risk, not a
+  fixed one — a future phase needing stronger guarantees would need real cross-process locking
+  (e.g. an OS file lock held for the duration of the read-modify-write) or a different store.
+- **The stored checksum is trusted, not re-verified against the stored script, on every read.**
+  `ScriptChecksum.Compute` runs once, at creation, inside this process; nothing in this project
+  ever writes a proposal's script again afterward, so the two can never diverge through any
+  code path this server exposes. If the on-disk JSON file were directly edited outside this
+  server (filesystem-level tampering), `Script` and `ScriptChecksumHex` could be made to
+  disagree with each other without detection — the same trust boundary this project already
+  places on `appsettings.json`/`appsettings.Local.json` applies here: the local filesystem
+  itself is a trusted part of the deployment, not something this server defends against.

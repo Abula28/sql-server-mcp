@@ -36,8 +36,15 @@ real systems, stdout reserved for MCP protocol frames, mandatory permission insp
 full test suite before considering any change complete). `docs/SECURITY.md` and
 `docs/LIMITATIONS.md` have the detailed security model and known gaps.
 
-The `ApprovedChanges` permission policy and `Capability.ChangePreparation` are authorization
-architecture for a future change-management phase, not a feature grant today — never add a
-tool that executes, deploys, or applies a database change under any policy without a separate,
-explicit decision to do so, and never compare `PermissionPolicy` values directly instead of
-going through `CapabilityAuthorizer`.
+`ApprovedChanges`/`Capability.ChangePreparation` permit *preparing* a `ScriptProposal`
+(`ChangeProposalTools`: create/get/list/submit-for-review/complete-review/cancel) — never
+executing, approving, rejecting, or handing one off. `IChangeApprovalRecorder` (the only
+interface that can record those decisions) must never be a dependency of any MCP tool or
+registered in `SqlServer.Mcp/Program.cs`'s DI container; only the separate, human-operated
+`SqlServer.Mcp.Approval` executable consumes it — enforced by
+`ToolInventoryTests.NoToolTypeClass_DependsOnTheApprovalRecorder`. A proposal's script,
+environment, and database name are immutable after creation — never add an "edit" tool. Never
+add arbitrary/dynamic SQL execution or automatic deployment without the separate, explicit
+decision described in `docs/SECURITY.md` "Future execution integration." Always go through
+`ToolSupport.RunCapabilityGatedAsync`/`CapabilityAuthorizer` — never compare `PermissionPolicy`
+values directly in a tool or service.

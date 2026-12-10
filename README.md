@@ -1,9 +1,18 @@
 # SqlServer.Mcp
 
-A local, read-only Model Context Protocol (MCP) server that lets Claude Code inspect SQL
-Server database metadata and business logic (stored procedures, functions, views, triggers,
-tables, indexes, constraints, foreign keys, and dependencies) in **Dev** and **Preprod**
-environments only — without ever receiving database credentials.
+A local Model Context Protocol (MCP) server for general SQL Server development in **Dev** and
+**Preprod** environments only, without ever giving Claude Code (or any MCP client) a database
+credential.
+
+- **Metadata inspection** (always available, every permission policy): stored procedures,
+  functions, views, triggers, tables, indexes, constraints, foreign keys, and dependencies.
+- **Change preparation** (only under the `ApprovedChanges` policy — see below): preparing a
+  proposed SQL script of **any kind** — SELECT, INSERT, UPDATE, DELETE, MERGE, CREATE, ALTER,
+  DROP, TRUNCATE, procedure execution, multi-statement/transactional scripts, migrations — as a
+  checksummed, immutable proposal for independent review and a human approval decision. **This
+  server never executes a script, under any policy.** Execution remains the responsibility of
+  your organization's own, separately authorized deployment mechanism — see
+  "Change-management workflow" below for exactly what is and isn't implemented.
 
 See `docs/SECURITY.md` for the full security model and `docs/LIMITATIONS.md` for known gaps.
 
@@ -12,10 +21,13 @@ See `docs/SECURITY.md` for the full security model and `docs/LIMITATIONS.md` for
 ```
 SqlServer.Mcp/
     src/
-        SqlServer.Mcp.Core/            domain models, SqlEnvironment enum, interfaces
-        SqlServer.Mcp.Infrastructure/   SQL Server access, credentials, security
-        SqlServer.Mcp/              MCP server host + tool definitions (stdio)
+        SqlServer.Mcp.Core/            domain models, SqlEnvironment enum, interfaces,
+                                        change-proposal models and state machine
+        SqlServer.Mcp.Infrastructure/   SQL Server access, credentials, security,
+                                        file-backed change-proposal store
+        SqlServer.Mcp/                 MCP server host + tool definitions (stdio)
         SqlServer.Mcp.Setup/            manual credential provisioning utility
+        SqlServer.Mcp.Approval/         manual change-proposal approval utility (NOT an MCP tool)
     tests/
         SqlServer.Mcp.Core.Tests/
         SqlServer.Mcp.Infrastructure.Tests/
@@ -159,21 +171,26 @@ specific environment only; policies are never shared or inferred across Dev/Prep
 | Metadata inspection tools (list/get procedures, views, tables, etc.) | ✅ | ✅ | ✅ |
 | Elevated principal (e.g. `db_owner`) detected | ❌ blocks access | ⚠️ permitted, loud warning | ⚠️ permitted, loud warning |
 | Failed permission inspection | ❌ blocks access | ❌ blocks access | ❌ blocks access |
-| Change-preparation capability (`ChangePreparation`) granted by policy | ❌ | ❌ | ✅ (granted, but **no tool implements it yet** — see below) |
-| Any tool that executes SQL or mutates the database | ❌ none exists | ❌ none exists | ❌ none exists |
+| Change-proposal tools (`create_change_proposal`, review, etc. — see below) | ❌ rejected | ❌ rejected | ✅ |
+| Approving, rejecting, or handing off a proposal via any MCP tool | ❌ no such tool exists under any policy |
+| Any tool that executes SQL or mutates the database | ❌ no such tool exists under any policy |
 
-**`ApprovedChanges` does not currently add any new behavior you can call.** This phase
-introduces it as a configuration value and the underlying capability-authorization
-architecture (`CapabilityAuthorizer` in `SqlServer.Mcp.Core.Security`) so that a future phase
-can add change-preparation tools without a breaking redesign. Configuring `ApprovedChanges`
-today only changes what `check_connection` reports (`ChangePreparationPermitted: true`,
-plus an explicit warning that no change-preparation tool exists yet) — the server's actual
-executable surface is identical to `MetadataOnly`.
+**`ApprovedChanges` adds change-*preparation* only — never execution.** It unlocks the
+`create_change_proposal`/`get_change_proposal`/`list_change_proposals`/
+`submit_change_proposal_for_review`/`complete_change_proposal_review`/`cancel_change_proposal`/
+`get_change_proposal_audit_log` MCP tools (see "Change-management workflow" below), gated
+through the centralized `CapabilityAuthorizer` (`SqlServer.Mcp.Core.Security`) so `Strict` and
+`MetadataOnly` reject every one of them outright, with the same fail-closed permission
+inspection as every other tool. **No MCP tool anywhere in this project — under any policy — can
+approve, reject, hand off, or execute a proposal.** That is done exclusively by a human running
+the separate `SqlServer.Mcp.Approval` utility directly in their own terminal; see below.
 
-The only reason to change the policy away from `Strict` today is the same one that justified
-`MetadataOnly`: an existing developer account that already holds elevated permissions (e.g.
-`db_owner`) which a tech lead and DBA have explicitly approved for AI-assisted development, and
-that you don't want to (or can't yet) replace with a dedicated least-privilege account.
+The only reason to change the policy away from `Strict` for metadata-only purposes is the same
+one that justified `MetadataOnly`: an existing developer account that already holds elevated
+permissions (e.g. `db_owner`) which a tech lead and DBA have explicitly approved for
+AI-assisted development, and that you don't want to (or can't yet) replace with a dedicated
+least-privilege account. Use `ApprovedChanges` instead of `MetadataOnly` only when you also
+want the change-proposal tools enabled for that environment.
 
 ```json
 "PermissionPolicy": "MetadataOnly"
@@ -188,6 +205,82 @@ this server reports and gates on elevated permissions it detects for *its own* t
 other process using the same credential (a `sqlcmd` session, SSMS, your own shell) is
 unaffected and outside this server's security boundary entirely. An unrecognized value in this
 field (a typo) makes the server refuse to start, rather than silently running with a default.
+
+### Change-management workflow (`ApprovedChanges` only)
+
+This section describes exactly what is implemented today. It is a change-*preparation* and
+*review* workflow, not a deployment pipeline — nothing here executes SQL.
+
+**Proposal lifecycle:**
+
+```
+Draft --submit--> PendingReview --review complete--> PendingApproval --?--> Approved --handoff--> HandedOff
+  |                    |                                   |                   |
+  +------cancel--------+------------cancel-----------------+                 (expires)
+                                                             |
+                                                        Rejected / Expired
+```
+
+- **Draft → PendingReview → PendingApproval**: `create_change_proposal`, `submit_change_proposal_for_review`,
+  and `complete_change_proposal_review` — all MCP tools, all usable by Claude Code (or any MCP
+  client) under `ApprovedChanges`. A proposal's script, target environment, and target database
+  are **immutable from creation** — there is no "edit" tool; if the script needs to change,
+  cancel this proposal and create a new one (with its own id and checksum).
+- **PendingApproval → Approved/Rejected**, and **Approved → HandedOff**: **only** through the
+  separate `SqlServer.Mcp.Approval` utility, run by a human directly in their own terminal. **No
+  MCP tool can reach this step.** An MCP tool argument that merely claims "a human approved
+  this" is never treated as proof — this is enforced structurally (the approval-recording
+  interface is never even registered in the MCP server's dependency injection container), not
+  just by convention.
+- **Any non-terminal status → Expired**: automatic, computed whenever a proposal is read, once
+  it has aged past `ProposalExpiryHours` (default 168 = 7 days) without a decision.
+- `cancel_change_proposal` withdraws a proposal from any non-terminal status.
+
+**What a proposal contains**: a unique id, target environment/database, the exact script text,
+its SHA-256 checksum, purpose, expected effects, identified risks, affected objects (best
+effort — may be incomplete, see `docs/LIMITATIONS.md`), verification instructions, optional
+rollback instructions plus an explicit `hasReliableRollback` flag (defaults to `false` — a
+rollback script's mere presence is never assumed reliable), creation timestamp, and current
+status. Every status transition is appended to an audit log (`get_change_proposal_audit_log`)
+that never contains credentials or secrets.
+
+**Approving a proposal:**
+
+```powershell
+dotnet publish src\SqlServer.Mcp.Approval\SqlServer.Mcp.Approval.csproj `
+    -c Release -r win-x64 --self-contained false `
+    -o ~\path\to\sql-server-mcp\publish\approval
+
+~\path\to\sql-server-mcp\publish\approval\SqlServer.Mcp.Approval.exe
+```
+
+**Critical**: this utility's `ChangeProposalsDirectory` setting (in its own `appsettings.json`,
+next to its own `.exe`) must point at the exact same physical directory as the running MCP
+server's `ChangeProposalsDirectory` — an absolute, shared path is strongly recommended once you
+move past local testing with the default relative path, since each `.exe` otherwise resolves a
+relative path against its own folder. The utility shows you the exact script and requires you
+to retype its checksum before recording a decision — approval always refers to the exact script
+content and target environment, never to a proposal id alone.
+
+**Configuration** (per-environment `ApprovedChanges`, plus two server-wide settings):
+
+```json
+{
+  "SqlServerMcp": {
+    "ChangeProposalsDirectory": "C:\\shared\\sql-server-mcp\\change-proposals",
+    "ProposalExpiryHours": 168,
+    "Environments": {
+      "Dev": { "ServerName": "...", "DatabaseName": "...", "PermissionPolicy": "ApprovedChanges" }
+    }
+  }
+}
+```
+
+**What is explicitly NOT implemented** (future-phase design only, see `docs/SECURITY.md`
+"Future execution integration"): any tool or mechanism that executes an approved script, any
+automatic deployment, any status transition that happens without a human directly running
+`SqlServer.Mcp.Approval`, and any claim that `HandedOff` means the script ran successfully — it
+only means a human recorded that they handed it to your deployment mechanism.
 
 ## 5. Register the MCP server in an existing Claude Code project
 
@@ -268,11 +361,11 @@ The result additionally reports `AvailableCapabilities` (the list of `Capability
 configured policy grants for this call — `["MetadataInspection"]` under `Strict`/`MetadataOnly`,
 `["ChangePreparation", "MetadataInspection"]` under `ApprovedChanges`, empty if access was not
 permitted at all) and `ChangePreparationPermitted` (a convenience boolean for the same thing).
-**A `true` value here means the policy permits that capability — it does not mean a
-change-preparation tool exists.** No version of this server implements one yet; under
-`ApprovedChanges`, `SecurityWarnings` will always additionally contain a sentence starting
-"ApprovedChanges policy is active." making this explicit, every single call, so the capability
-being granted by policy can never be mistaken for a feature being available to use.
+Under `ApprovedChanges`, `SecurityWarnings` will always additionally contain a sentence starting
+"ApprovedChanges policy is active." confirming that the change-proposal *preparation* tools are
+enabled — but, every single call, also stating explicitly that no tool can execute, approve, or
+deploy a proposal. **A `true` `ChangePreparationPermitted` means the policy permits preparing a
+proposal, never that executing one is possible through this server.**
 
 ## 8. Test individual metadata tools
 
@@ -315,9 +408,17 @@ Or inspect/edit the entry directly in your own `~/.claude.json` (Windows:
   parity before trusting a Preprod-only test result.
 - **Reviewer**: use `search_procedure_definitions` and `get_referencing_objects` to assess
   blast radius of a proposed change, with the limitations in `docs/LIMITATIONS.md` in mind.
+- **Change proposer** (only when the target environment is configured `ApprovedChanges`): use
+  `create_change_proposal` with the exact SQL script, then `submit_change_proposal_for_review`
+  and `complete_change_proposal_review` to record independent review findings. Never claim a
+  proposal is "approved" in conversation with the user — only `list_change_proposals`/
+  `get_change_proposal` reflect the real status, and only a human running the separate
+  `SqlServer.Mcp.Approval` utility can change it to `Approved`.
 
 No agent role should ever need a tool this server doesn't provide to read database structure
-or logic. If one seems necessary, that's a sign the request should go to a human DBA instead.
+or logic, and no agent role should ever need (or be given) a tool that executes SQL or applies
+a database change — if a request seems to need either, that's a sign it should go to a human
+DBA/deployment process instead.
 
 ## Migrating an existing installation from `sql-server-readonly-mcp`
 
