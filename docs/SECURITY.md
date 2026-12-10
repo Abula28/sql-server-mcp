@@ -143,12 +143,320 @@ without re-deriving policy comparisons across the codebase.
   `AccessPermitted: false` — `CapabilityAuthorizer` does not rely on that upstream guarantee
   alone.
 
-**This is authorization architecture for a capability with no implementation yet.** Granting
-`ChangePreparation` does not create a tool, does not accept a SQL change as input, and does not
-let a caller reach any new code path — `ToolInventoryTests` continues to assert the exact,
-closed set of MCP tools this server exposes, which is unchanged by this phase. `check_connection`
-reports a granted-but-unimplemented `ChangePreparation` capability explicitly (see README.md)
-specifically so this distinction is never left to the caller to infer.
+As of this phase, `ChangePreparation` is exercised by `ChangeProposalTools`
+(`SqlServer.Mcp/Tools/ChangeProposalTools.cs`) through `ToolSupport.RunCapabilityGatedAsync`,
+which calls `IPermissionGate.EnsureCapabilityAsync` — the single centralized choke point that
+runs the mandatory permission inspection (unchanged, fail-closed) and then checks the required
+capability via `CapabilityAuthorizer`, all before the tool's own logic runs. No tool compares
+`PermissionPolicy` values directly; `ToolInventoryTests.EveryToolTypeClass_DependsOnThePermissionGate`
+and the change-management-specific tests guard this. `ChangePreparation` still only ever means
+*preparing* a proposal — see "General SQL script proposal model" and "Script handling" below
+for what that does and does not include.
+
+## General SQL script proposal model
+
+A `ScriptProposal` (`SqlServer.Mcp.Core/ChangeManagement/ChangeProposalModels.cs`) represents a
+complete SQL script of **any kind** — there is no statement-type allowlist, keyword filter, or
+restriction to a particular database object type. The model is deliberately general because,
+as `docs/LIMITATIONS.md` explains, SQL keywords do not reliably determine whether a script is
+safe, read-only, or reversible — this server does not attempt that classification at all; it
+relies entirely on independent human review and an explicit, separate human approval decision.
+
+- **Immutable by construction.** `Script`, `Environment`, and `DatabaseName` are set once at
+  creation and never exposed through any mutator — there is no "edit proposal" tool anywhere in
+  this project. If a script needs to change, the correct action is to cancel the proposal and
+  create a new one, which gets its own identifier and its own SHA-256 checksum
+  (`ScriptChecksum.Compute`). This sidesteps an entire class of bugs where a reviewed/approved
+  script could silently diverge from what a human actually looked at.
+- **`HasReliableRollback` defaults to `false`** and must be explicitly asserted `true` by the
+  proposal's author — supplying rollback text in `RollbackInstructions` never, by itself,
+  implies the rollback is reliable. Many operations (`TRUNCATE`, `DROP`, most `DELETE`s without
+  a prior backup) have no reliable rollback at all, and this model never assumes otherwise.
+- **Content is treated as untrusted.** The script, purpose, risks, and every other free-text
+  field are stored and displayed exactly as supplied — never parsed, interpreted, or executed
+  by this server. See "Script handling" below.
+
+## Approval workflow and the approver-impersonation boundary
+
+The lifecycle (`ProposalStatus`, enforced by the fail-closed `ProposalTransitions` allow-list
+in `ChangeProposalModels.cs`) is: `Draft` → `PendingReview` → `PendingApproval` → `Approved` or
+`Rejected` → (`Approved` only) `HandedOff`. `Draft`, `PendingReview`, and `PendingApproval` can
+each become `Cancelled` — but `Approved` cannot: once a human has recorded an approval, the
+proposal can only proceed to `HandedOff` or age into `Expired`, never be withdrawn by its
+author (an MCP-reachable tool call). Every non-terminal status — `Draft`, `PendingReview`,
+`PendingApproval`, and `Approved` — ages into `Expired` after `ProposalExpiryHours` without
+reaching a terminal outcome, enforced identically by every single operation that loads a
+proposal (`FileChangeProposalStore.LoadAsync`), never only by a prior read or listing call —
+see "Cross-process consistency and lost-update prevention" below for exactly how.
+`ProposalTransitions`'s own XML documentation records both of these as deliberate, tested
+invariants — not incidental behavior — specifically because an earlier draft of this table got
+the first one (cancellation) looser than intended and the second one (expiry from `Draft`/
+`PendingReview`) too strict by omission; both are now covered directly by
+`ProposalTransitionsTests`.
+
+The split that makes AI self-approval structurally impossible, not just discouraged by
+convention:
+
+- **`IChangeProposalAuthoring`** (`SqlServer.Mcp.Core/ChangeManagement/IChangeProposalStore.cs`)
+  covers create/get/list/submit-for-review/complete-review/cancel. This is the only
+  change-management interface any `[McpServerToolType]` class in this project depends on —
+  enforced by `ToolInventoryTests.NoToolTypeClass_DependsOnTheApprovalRecorder`.
+- **`IChangeApprovalRecorder`** covers `RecordDecisionAsync` (Approved/Rejected),
+  `RecordHandoffAsync`, and `ExpireAsync`. `SqlServer.Mcp/Program.cs` (the MCP host) never
+  registers this interface in its dependency-injection container — only
+  `src/SqlServer.Mcp.Approval` (a completely separate executable, run directly by a human, with
+  no MCP server, no stdio transport, and no code path an AI conversation can reach) registers
+  and calls it.
+- **`RecordDecisionAsync` requires the approver to positively confirm the exact script checksum
+  and target environment** (`confirmedScriptChecksumHex`, `confirmedEnvironment`), checked
+  against the proposal's own immutable values; a mismatch throws
+  `ProposalApprovalMismatchException` and records nothing. Combined with proposal immutability,
+  this is what "approval must refer to the exact script content and target environment" means
+  concretely — there is no way for an approval to silently apply to different content, because
+  the content it was issued against cannot change after the fact.
+- **An MCP tool argument that claims "a human approved this" is never treated as proof.**
+  `complete_change_proposal_review`'s `recommendApproval` parameter is explicitly documented
+  and tested (`ChangeProposalToolsTests.CompleteChangeProposalReview_RecommendApprovalTrue_NeverChangesStatusToApproved`)
+  as advisory-only input recorded in the audit trail — passing `true` never changes a
+  proposal's status to `Approved`.
+- **`HandedOff` records that a handoff occurred, never that the script executed successfully.**
+  This server has no visibility into the organization's deployment mechanism and makes no claim
+  about its outcome.
+
+## Approval utility identity and authorization boundary
+
+The structural guarantee described above — no MCP tool, and therefore no AI conversation, can
+ever reach `IChangeApprovalRecorder` — proves something specific and narrow: *a process other
+than the MCP server, run directly by a human in an interactive terminal, produced this
+decision.* It is important to be precise about what this does and does not additionally prove,
+because it would be easy to overstate it.
+
+**What IS guaranteed:** process separation. Approving, rejecting, or recording a handoff
+requires running `SqlServer.Mcp.Approval` directly — a completely different executable, with no
+stdio MCP transport, no tool registration, and (per `ToolInventoryTests.NoToolTypeClass_DependsOnTheApprovalRecorder`)
+no code path any MCP tool call can reach. An AI agent operating only through the MCP server's
+tool surface cannot produce an `Approved`/`Rejected`/`HandedOff` status under any circumstance.
+
+**What is NOT guaranteed: authentication of who ran it, or authorization that they were allowed
+to.** `ApproverIdentity`/`operatorIdentity` (recorded on `ApprovalRecord`/`ChangeAuditEvent`)
+are free-text strings typed at a console prompt. This project:
+
+- Does **not** check the typed identity against the Windows user account the process is
+  actually running under.
+- Does **not** integrate with Active Directory, SSO, or any other identity provider.
+- Does **not** verify the person typing is who they claim, or that they hold any particular
+  role or permission to approve the specific proposal in front of them.
+- Does **not** prevent the same person (or script, if someone automated keystrokes into this
+  interactive tool — which is itself a misuse this design does not detect) from typing a
+  different name each time.
+
+Concretely: if your threat model includes "an unauthorized person with access to the machine or
+account `SqlServer.Mcp.Approval` runs under could approve something they shouldn't," this
+project's own code does **not** close that gap. The gap must be closed by your organization's
+own, separate controls — who has an account on that machine, what runs that account is
+restricted to, whether the machine itself requires additional authentication, physical access
+control, etc. This is deliberately analogous to every other "the local environment is trusted"
+boundary already documented in this file (credential storage, the local filesystem hosting
+`ChangeProposalsDirectory`) — this project secures the *mechanism* by which a decision is
+recorded (it must come from this specific separate process), not the *identity* of the person
+operating that process.
+
+**Do not read "process separation prevents AI self-approval" as "this system authenticates
+human approvers."** They are different guarantees. This project implements and tests the first.
+It does not implement the second, and nothing in this document, the README, or the source
+should be read as claiming otherwise.
+
+## Cross-process consistency and lost-update prevention
+
+The MCP server and the separate `SqlServer.Mcp.Approval` utility are independent OS processes
+that can act on the same proposal at nearly the same time (the MCP server preparing/cancelling
+while a human is mid-review in the approval utility, or vice versa). `FileChangeProposalStore`
+prevents a lost update or a conflicting lifecycle transition structurally, not by convention:
+
+- **Every operation that touches a proposal** (`GetAsync`, `ListAsync`, `GetAuditLogAsync`,
+  `SubmitForReviewAsync`, `CompleteReviewAsync`, `CancelAsync`, `RecordDecisionAsync`,
+  `RecordHandoffAsync`, `ExpireAsync`) acquires a real OS-level exclusive lock
+  (`FileShare.None`) on a sidecar `.lock` file for that one proposal before doing anything else.
+  `FileShare.None` is enforced by the operating system across every process on the machine —
+  this is genuine cross-process mutual exclusion, not an in-process-only semaphore that a
+  second process could simply ignore.
+- **The proposal's state is always read fresh, AFTER the lock is acquired — never before, and
+  never from a value a caller supplied.** No public method on `FileChangeProposalStore` accepts
+  a previously-loaded `ScriptProposal` and writes it back; every mutating method re-reads the
+  current on-disk record under the lock, validates the requested transition against that fresh
+  state via `ProposalTransitions`, and only then writes. Concretely: if two conflicting
+  transitions race (e.g. one caller cancelling while another simultaneously records an
+  approval), whichever acquires the lock second always observes the first caller's
+  already-applied change and is evaluated against it — `ProposalTransitions` correctly rejects
+  the now-illegal second transition (a terminal status accepts no further transitions). Exactly
+  one of the two wins, regardless of which one happened to run first; neither corrupts the
+  other's effect, and neither is silently lost.
+  (`FileChangeProposalStoreTests.ConcurrentCancelAndApproval_OnTheSamePendingApprovalProposal_ExactlyOneWins_RegardlessOfOrdering`
+  exercises exactly this race directly.)
+- **A failed transition writes nothing.** If the fresh-state check inside the lock rejects the
+  requested transition, the method throws before `SaveAsync` is ever called — the proposal's
+  on-disk content and its audit log are both left completely untouched. There is no
+  partially-applied state to clean up, because nothing partial is ever written.
+  (`FileChangeProposalStoreTests.FailedTransition_NeverAppendsAnAuditEvent_OrChangesStoredState`.)
+- **If the lock cannot be acquired within a bounded time** (default 10 seconds, retried every
+  25ms), the operation throws `ProposalStorageConflictException` having neither read nor written
+  anything — explicitly documented on that exception as safe to simply retry, since "nothing
+  happened" is the only possible outcome of that specific failure mode. The timeout is measured
+  with a real wall-clock `Stopwatch`, independent of the injectable `TimeProvider` used for
+  domain timestamps, so it behaves identically in production regardless of how a test
+  fast-forwards proposal-age/expiry calculations. `ListAsync` treats this one specific failure
+  differently from a single-proposal lookup: a proposal that is contended at the exact moment a
+  listing runs is simply omitted from that listing (it reappears on the next call once the
+  contention clears) rather than failing the entire `list_change_proposals` call over one
+  momentarily busy proposal — the omission is never silently treated as "this proposal doesn't
+  exist" or "its status is X," it is excluded from that one snapshot entirely.
+- **Writes themselves remain atomic** via the existing temp-file-then-`File.Move(overwrite:
+  true)` pattern, so even without the lock, a reader could never observe a torn/partial write —
+  the lock's job is specifically to prevent two WRITERS from racing each other based on stale
+  reads, which atomicity alone does not solve.
+- **What is still a human-paced tradeoff, not a correctness gap:** under real contention, the
+  losing caller's operation fails (either as a rejected transition or, on a lock-acquisition
+  timeout, as `ProposalStorageConflictException`) rather than silently queuing or
+  auto-retrying. For a workflow where every mutation is either an occasional MCP tool call or a
+  human directly operating a terminal, requiring an explicit retry on genuine contention is an
+  acceptable cost for the stronger guarantee that no update is ever silently lost.
+
+## Expiry enforcement consistency
+
+`FileChangeProposalStore.LoadAsync` is the single read path every public method on the store
+ultimately goes through — `GetAsync`, `ListAsync` (per entry), `GetAuditLogAsync`, and (via the
+shared `MutateAsync` helper) every one of `SubmitForReviewAsync`, `CompleteReviewAsync`,
+`CancelAsync`, `RecordDecisionAsync`, `RecordHandoffAsync`, and `ExpireAsync`. `LoadAsync`
+applies automatic expiry unconditionally, as part of the load itself, on every single call —
+not only from `GetAsync`/`ListAsync`.
+
+This closes a real gap an earlier version of this code had: expiry was only applied inside
+`GetAsync`/`ListAsync`, so a proposal that aged out while nobody had happened to read it yet
+could still be submitted for review, approved, rejected, or handed off as though it were still
+active, simply because no prior call had "noticed" it should have expired. Now, calling e.g.
+`SubmitForReviewAsync` directly against a proposal that aged out in `Draft` — with no `GetAsync`
+or `ListAsync` call anywhere beforehand — still correctly applies and persists `Expired` before
+the submit transition is even attempted, which then fails with
+`InvalidProposalTransitionException` exactly as it would if a read had happened first. See
+`FileChangeProposalStoreTests.Expiry_EnforcedDirectly_*` for the direct regression coverage
+(one test per mutating operation, each with zero prior reads).
+
+`ExpireAsync` (the approval utility's manual "expire this now" action) is idempotent against
+this: if `LoadAsync` already applied automatic expiry by the time `ExpireAsync`'s own logic
+runs, it returns the already-expired record as a no-op success rather than attempting (and
+failing) an `Expired` → `Expired` transition, which `ProposalTransitions` would otherwise
+reject as illegal (`Expired` is terminal).
+
+## Listing observability — omissions are reported, never silent
+
+`ListAsync` returns a `ProposalListResult`, not a bare list. Two situations omit a proposal
+from the successfully-loaded `Proposals` collection — a corrupted record (see "Script integrity
+verification" below) and a proposal momentarily locked by a concurrent operation (see
+"Cross-process consistency" above) — and both are reported explicitly via `OmittedCount`/
+`OmittedReasons`, a list of sanitized, per-proposal reason strings (the proposal's id and a
+fixed, generic phrase — never a raw exception message, a file path, or script content).
+`OmittedCount: 0` means the listing is complete; a non-zero value means a caller (the MCP tool
+response, or the approval utility's console output) can see and report that the listing was
+incomplete, rather than only being able to infer it indirectly (or not at all) from a shorter
+list than expected.
+
+## Script integrity verification — what it does and does not defend against
+
+Every load of a proposal (`GetAsync`, `ListAsync`, `GetAuditLogAsync`, and the read step inside
+every mutating operation) recomputes `ScriptChecksum.Compute(proposal.Script)` and compares it
+against the `ScriptChecksumHex` stored alongside it — the stored checksum is never trusted on
+its own. A mismatch, or a file that fails to deserialize as a well-formed proposal at all, is
+rejected via `ProposalIntegrityException` before the record is returned, repaired, or acted
+upon by any status transition. `ListAsync` excludes a corrupted record from its results (rather
+than failing the entire listing) but never includes it as if it were valid;
+`RecordDecisionAsync` and every other mutating method reject a corrupted record outright, even
+when the caller supplies what would otherwise be a matching checksum, because the record itself
+is untrustworthy before any checksum comparison is meaningful.
+
+**What this detects: accidental corruption.** A truncated or interrupted write that somehow
+left a half-updated file, a bit flip, or — most realistically — a human directly editing the
+JSON file's `Script` field (e.g. in a text editor, outside this project's own tools) without
+also recomputing and updating `ScriptChecksumHex` to match. All of these produce a detectable
+mismatch and are rejected.
+
+**What this does NOT defend against: a capable attacker with local filesystem write access.**
+SHA-256 is an unkeyed cryptographic hash, not a message authentication code (MAC) or a digital
+signature. Anyone with the same filesystem write access needed to tamper with `Script` in the
+first place has exactly the same access needed to recompute `ScriptChecksum.Compute` over their
+modified text and overwrite `ScriptChecksumHex` to match it — producing a record that passes
+this check while containing entirely attacker-controlled content. **This check does not, and
+cannot, turn an untrusted local filesystem into a trusted one.** The local filesystem hosting
+`ChangeProposalsDirectory` remains, exactly as `appsettings.json`/`appsettings.Local.json` and
+the Windows Credential Manager store already are elsewhere in this project, a trusted part of
+the deployment — something this server's design assumes is not hostile, not something it
+defends against being hostile. A deployment with a genuine local-attacker threat model would
+need a keyed MAC or a signature verified against a key the attacker cannot also obtain (e.g.
+one held only by the separate approval utility, or external to both processes entirely) — this
+project does not implement that, and does not claim to.
+
+## Script handling — no keyword filtering, no execution, ever
+
+- **No statement-type restriction.** `create_change_proposal` accepts any SQL text —
+  `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE`, `ALTER`, `DROP`, `TRUNCATE`,
+  procedure execution, multi-statement/transactional scripts, migrations. This is intentional:
+  attempting to keyword-filter "safe" scripts from "dangerous" ones would be both incomplete
+  (the same mitigation this project already rejects for its existing metadata queries — see
+  "Defense in depth" above) and would misrepresent a filtering heuristic as a security
+  boundary. The security boundary here is structural: no tool executes the script, under any
+  policy, ever.
+- **The exact script text is preserved.** `FileChangeProposalStore` persists `Script` verbatim
+  and never reformats, truncates, or otherwise silently modifies a proposal once created.
+- **Nothing in the change-management subsystem issues a `CommandType.Text` call against the
+  target database with the proposal's script.** `FileChangeProposalStore` only reads and writes
+  local JSON files under `ChangeProposalsDirectory` — it has no `ISqlConnectionFactory`
+  dependency at all, and the existing metadata-query repository (`SqlMetadataRepository`) has
+  no dependency on the change-management subsystem either. The two are architecturally
+  independent; a defect in one cannot grant capability in the other.
+
+## Future execution integration — explicitly not implemented in this phase
+
+This phase implements preparation, review, and a human-recorded approval/rejection/handoff
+decision. It does **not** implement, and this repository contains no code path for, any of the
+following — they are documented here as the design boundary a future, separate phase would
+need to define, not as a roadmap commitment:
+
+- **Integration boundary.** Any future execution mechanism must be a process entirely separate
+  from this MCP server and from `SqlServer.Mcp.Approval` — consistent with "Keep approval and
+  execution responsibilities separate" — and must itself independently enforce every
+  restriction in this document (no credential exposure to an AI agent, no Production access,
+  mandatory human sign-off). This server would, at most, supply the exact approved script text
+  and its checksum for the execution mechanism to act on; it would never invoke that mechanism
+  itself.
+- **Human approval requirement.** Execution must never be triggered by anything other than an
+  explicit human action, separate from (not merely downstream of) the `Approved` status this
+  phase already requires a human to set.
+- **Database principal requirements.** Any execution path would need its own dedicated
+  principal and permission review — the principal this server's own metadata queries use must
+  never be assumed adequate or reused for execution, since this server's own permission
+  inspection is designed around read-only/metadata access, not around what a write-capable
+  principal would need reviewed.
+- **Environment restrictions.** The same Dev/Preprod-only restriction (never Production) that
+  governs every other part of this project would apply identically.
+- **Result handling.** Execution success/failure must be reported from direct, independent
+  evidence produced by the execution mechanism itself — never inferred from `HandedOff`, from
+  this server's own state, or from an AI agent's claim.
+- **Timeouts and cancellation.** A long-running or multi-statement script's execution lifecycle
+  (partial failure, mid-script cancellation, transactional rollback behavior) is a correctness
+  concern for the execution mechanism to define and test independently; this server's own
+  `RequestThrottle`/cancellation-token plumbing governs only its own MCP tool calls and has no
+  bearing on an external execution process.
+- **Verification requirements.** `VerificationInstructions` on the proposal is author-supplied
+  guidance for a human to confirm the change's effect after execution — it is not run
+  automatically by anything in this project, in this phase or any future one implied by this
+  document alone.
+- **Audit requirements.** Any execution integration would need its own audit trail, correlated
+  with (but not replacing) this phase's proposal audit log, and must never record credentials
+  or secrets — identical to the constraint this phase already applies to
+  `ChangeAuditEvent.Detail`.
+- **Security limitations.** Everything in `docs/LIMITATIONS.md` about dependency-metadata
+  incompleteness, permission-inspection scope, and redaction limits remains true for any
+  execution-phase design — none of those gaps are closed by this phase, and a future phase must
+  not assume they are.
 
 ## Configurable TLS settings — secure by default, explicit to change
 
@@ -281,3 +589,10 @@ API) — this server does not make that decision for you.
 - Automatically downgrade encryption or certificate validation for any environment, under any
   circumstance (including a failed connection) — `Encrypt`/`TrustServerCertificate` are read
   exactly as configured and nothing retries with weaker settings.
+- Execute, approve, reject, or deploy a change proposal through any MCP tool, under any
+  permission policy — `create_change_proposal` and the other `ApprovedChanges`-gated tools
+  (see "General SQL script proposal model" above) only prepare and track a proposal's text and
+  lifecycle status; recording a decision requires a human running the separate
+  `SqlServer.Mcp.Approval` executable directly, and even then no execution occurs.
+- Treat an MCP tool argument that claims a human approved something as actual proof of
+  approval.

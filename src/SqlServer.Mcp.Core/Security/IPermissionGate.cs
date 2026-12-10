@@ -16,6 +16,17 @@ public interface IPermissionGate
     /// now or within the cache window.
     /// </summary>
     Task EnsureValidatedAsync(SqlEnvironment environment, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Runs the same mandatory, fail-closed validation as <see cref="EnsureValidatedAsync"/>,
+    /// then additionally throws <see cref="CapabilityNotPermittedException"/> if
+    /// <paramref name="capability"/> is not granted by the environment's configured
+    /// <see cref="PermissionPolicy"/> (via <see cref="CapabilityAuthorizer"/>). This is the
+    /// single centralized choke point for every change-preparation (or future) operation that
+    /// requires more than bare metadata access — individual tools must call this instead of
+    /// comparing <see cref="PermissionPolicy"/> values themselves.
+    /// </summary>
+    Task EnsureCapabilityAsync(SqlEnvironment environment, Capability capability, CancellationToken cancellationToken);
 }
 
 /// <summary>

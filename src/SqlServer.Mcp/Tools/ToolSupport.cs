@@ -79,6 +79,44 @@ internal static class ToolSupport
     }
 
     /// <summary>
+    /// The mandatory path for every change-preparation tool: validates permissions AND the
+    /// specific <see cref="Capability"/> the operation requires (via
+    /// <see cref="IPermissionGate.EnsureCapabilityAsync"/>, which centralizes the policy lookup
+    /// through <c>CapabilityAuthorizer</c>) before running <paramref name="action"/>. Strict and
+    /// MetadataOnly reject every call through this path, since neither grants any capability
+    /// beyond <c>MetadataInspection</c> — see <c>CapabilityNotPermittedException</c>.
+    /// </summary>
+    public static async Task<T> RunCapabilityGatedAsync<T>(
+        RequestThrottle throttle,
+        IErrorSanitizer sanitizer,
+        IPermissionGate permissionGate,
+        SqlEnvironment environment,
+        Capability capability,
+        Func<Task<T>> action,
+        CancellationToken cancellationToken)
+    {
+        using var _ = await throttle.AcquireAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await permissionGate.EnsureCapabilityAsync(environment, capability, cancellationToken).ConfigureAwait(false);
+            return await action().ConfigureAwait(false);
+        }
+        catch (McpException)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            var sanitized = sanitizer.Sanitize(ex);
+            throw new McpException($"[{sanitized.Category}] {sanitized.Message}");
+        }
+    }
+
+    /// <summary>
     /// Bypasses the permission gate. Exempt by design, and ONLY for these two cases:
     /// list_environments (never touches a database at all) and check_connection (whose
     /// entire purpose IS the live, uncached permission check — gating it would prevent it

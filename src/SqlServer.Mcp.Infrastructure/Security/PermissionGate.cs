@@ -64,6 +64,26 @@ public sealed class PermissionGate(
         }
     }
 
+    public async Task EnsureCapabilityAsync(SqlEnvironment environment, Capability capability, CancellationToken cancellationToken)
+    {
+        // EnsureValidatedAsync already throws PermissionValidationFailedException, fail-closed,
+        // for a failed inspection or a policy that rejects access outright. Reaching the line
+        // below means access IS permitted, so CapabilityAuthorizer only needs AccessPermitted —
+        // see its implementation, which never reads NoElevatedPermissionsDetected.
+        await EnsureValidatedAsync(environment, cancellationToken).ConfigureAwait(false);
+
+        var policy = ResolvePolicy(environment);
+        var outcome = new PermissionPolicyOutcome(AccessPermitted: true, NoElevatedPermissionsDetected: true);
+
+        if (!CapabilityAuthorizer.IsGranted(policy, outcome, capability))
+        {
+            logger.LogWarning(
+                "Permission gate denied capability {Capability} for environment {Environment} under policy {Policy}.",
+                capability, environment, policy);
+            throw new CapabilityNotPermittedException(environment, policy, capability);
+        }
+    }
+
     private PermissionPolicy ResolvePolicy(SqlEnvironment environment)
     {
         // An environment reaching the gate without a registered profile is a configuration

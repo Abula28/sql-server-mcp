@@ -2,9 +2,11 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using SqlServer.Mcp.Core.ChangeManagement;
 using SqlServer.Mcp.Core.Diagnostics;
 using SqlServer.Mcp.Core.Repositories;
 using SqlServer.Mcp.Core.Security;
+using SqlServer.Mcp.Infrastructure.ChangeManagement;
 using SqlServer.Mcp.Infrastructure.Concurrency;
 using SqlServer.Mcp.Infrastructure.Configuration;
 using SqlServer.Mcp.Infrastructure.Connections;
@@ -57,6 +59,16 @@ builder.Services.AddSingleton<IProcedureComparer, ProcedureComparer>();
 builder.Services.AddSingleton<IConnectionDiagnosticsService, ConnectionDiagnosticsService>();
 builder.Services.AddSingleton<RequestThrottle>();
 
+// Change-management: this host registers ONLY the preparation-side interface. The
+// concrete FileChangeProposalStore also implements IChangeApprovalRecorder, but that
+// interface is deliberately never registered here — only the separate, human-operated
+// SqlServer.Mcp.Approval utility (a different process, different Program.cs) resolves it.
+// This is what makes it structurally impossible for any MCP tool call to record an
+// approval/rejection/handoff decision, not merely a convention. See
+// ChangeManagementToolInventoryTests for the regression test that locks this in.
+builder.Services.AddSingleton<FileChangeProposalStore>();
+builder.Services.AddSingleton<IChangeProposalAuthoring>(sp => sp.GetRequiredService<FileChangeProposalStore>());
+
 builder.Services
     .AddMcpServer(options =>
     {
@@ -74,7 +86,8 @@ builder.Services
     .WithTools<TableTools>()
     .WithTools<TriggerTools>()
     .WithTools<DependencyTools>()
-    .WithTools<ComparisonTools>();
+    .WithTools<ComparisonTools>()
+    .WithTools<ChangeProposalTools>();
 
 var app = builder.Build();
 await app.RunAsync();

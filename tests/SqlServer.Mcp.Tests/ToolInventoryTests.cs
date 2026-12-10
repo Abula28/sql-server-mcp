@@ -1,5 +1,6 @@
 using System.Reflection;
 using ModelContextProtocol.Server;
+using SqlServer.Mcp.Core.ChangeManagement;
 using SqlServer.Mcp.Core.Security;
 using SqlServer.Mcp.Tools;
 using Xunit;
@@ -24,6 +25,9 @@ public class ToolInventoryTests
         "list_triggers", "get_trigger",
         "get_dependencies", "get_referencing_objects",
         "compare_procedures",
+        "create_change_proposal", "get_change_proposal", "list_change_proposals",
+        "submit_change_proposal_for_review", "complete_change_proposal_review",
+        "cancel_change_proposal", "get_change_proposal_audit_log",
     ];
 
     private static readonly string[] ForbiddenNameFragments =
@@ -31,6 +35,13 @@ public class ToolInventoryTests
         "execute_sql", "exec_sql", "run_sql", "run_query", "execute_query", "raw_sql",
         "sp_executesql", "xp_cmdshell", "shell", "os_command", "insert", "update", "delete",
         "drop", "truncate", "merge", "grant", "revoke", "deny",
+        // Change-management additions: no MCP tool may ever approve, reject, deploy/hand off,
+        // or execute a proposal — only the separate, human-operated SqlServer.Mcp.Approval
+        // utility (which has no MCP tool surface at all) may do any of those. "change_proposal"
+        // itself is intentionally allowed (that's the capability-gated preparation surface);
+        // these fragments guard the specific verbs that must never appear on an MCP-reachable
+        // tool name.
+        "approve", "reject", "deploy", "handoff", "hand_off", "execute",
     ];
 
     private static IEnumerable<(string Name, MethodInfo Method)> DiscoverTools()
@@ -123,6 +134,27 @@ public class ToolInventoryTests
         {
             var constructorParameterTypes = type.GetConstructors().SelectMany(c => c.GetParameters()).Select(p => p.ParameterType);
             Assert.Contains(typeof(IPermissionGate), constructorParameterTypes);
+        }
+    }
+
+    /// <summary>
+    /// Structural enforcement — not just convention — that no MCP tool can record an
+    /// approval/rejection/handoff decision for a change proposal. <see cref="IChangeApprovalRecorder"/>
+    /// is the only interface that can do that, and it must never be a dependency of any
+    /// [McpServerToolType] class; the separate SqlServer.Mcp.Approval utility is the sole
+    /// consumer. If this test ever fails, a tool was wired to the approval-recording interface
+    /// and must be fixed before merging, not have this test loosened.
+    /// </summary>
+    [Fact]
+    public void NoToolTypeClass_DependsOnTheApprovalRecorder()
+    {
+        var assembly = typeof(EnvironmentTools).Assembly;
+        var toolTypeClasses = assembly.GetTypes().Where(t => t.GetCustomAttribute<McpServerToolTypeAttribute>() is not null);
+
+        foreach (var type in toolTypeClasses)
+        {
+            var constructorParameterTypes = type.GetConstructors().SelectMany(c => c.GetParameters()).Select(p => p.ParameterType);
+            Assert.DoesNotContain(typeof(IChangeApprovalRecorder), constructorParameterTypes);
         }
     }
 }
