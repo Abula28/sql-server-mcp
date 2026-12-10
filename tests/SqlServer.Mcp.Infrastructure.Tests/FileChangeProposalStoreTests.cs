@@ -101,9 +101,11 @@ public sealed class FileChangeProposalStoreTests : IDisposable
         var devList = await store.ListAsync(SqlEnvironment.Dev, null, CancellationToken.None);
         var preprodList = await store.ListAsync(SqlEnvironment.Preprod, null, CancellationToken.None);
 
-        Assert.Single(devList);
-        Assert.Single(preprodList);
-        Assert.All(devList, p => Assert.Equal(SqlEnvironment.Dev, p.Environment));
+        Assert.Single(devList.Proposals);
+        Assert.Single(preprodList.Proposals);
+        Assert.All(devList.Proposals, p => Assert.Equal(SqlEnvironment.Dev, p.Environment));
+        Assert.Equal(0, devList.OmittedCount);
+        Assert.Empty(devList.OmittedReasons);
     }
 
     [Fact]
@@ -117,10 +119,10 @@ public sealed class FileChangeProposalStoreTests : IDisposable
         var drafts = await store.ListAsync(SqlEnvironment.Dev, ProposalStatus.Draft, CancellationToken.None);
         var pendingReview = await store.ListAsync(SqlEnvironment.Dev, ProposalStatus.PendingReview, CancellationToken.None);
 
-        Assert.Single(drafts);
-        Assert.Equal(draft.Id, drafts[0].Id);
-        Assert.Single(pendingReview);
-        Assert.Equal(submitted.Id, pendingReview[0].Id);
+        Assert.Single(drafts.Proposals);
+        Assert.Equal(draft.Id, drafts.Proposals[0].Id);
+        Assert.Single(pendingReview.Proposals);
+        Assert.Equal(submitted.Id, pendingReview.Proposals[0].Id);
     }
 
     [Fact]
@@ -354,6 +356,179 @@ public sealed class FileChangeProposalStoreTests : IDisposable
         Assert.Equal(ProposalStatus.Cancelled, fetched.Status);
     }
 
+    // ---------------------------------------------------------------------------------------
+    // Expiry must be enforced identically by every operation, and must never depend on a prior
+    // GetAsync/ListAsync call having already "noticed" that a proposal aged out. Each test below
+    // ages a proposal past its retention window and then calls a MUTATING operation DIRECTLY —
+    // with NO GetAsync/ListAsync call anywhere beforehand — and confirms the mutation itself
+    // observes (and persists) the expiry before its own requested transition is even attempted.
+    // ---------------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Expiry_EnforcedDirectly_BySubmitForReviewAsync_WithNoPriorReadOfAnyKind()
+    {
+        var store = BuildStore(proposalExpiryHours: 1);
+        var created = await CreateSampleAsync(store);
+        _time.Advance(TimeSpan.FromHours(2));
+
+        var ex = await Assert.ThrowsAsync<InvalidProposalTransitionException>(
+            () => store.SubmitForReviewAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None));
+        Assert.Equal(ProposalStatus.Expired, ex.From);
+
+        // The attempted mutation's own fresh load is what flipped the on-disk state to
+        // Expired — proven by reading the raw file directly, bypassing the store entirely, so
+        // this cannot be satisfied by some OTHER call (there was none) having already applied it.
+        var raw = await File.ReadAllTextAsync(ProposalFilePath(SqlEnvironment.Dev, created.Id));
+        Assert.Contains("\"Status\": \"Expired\"", raw);
+    }
+
+    [Fact]
+    public async Task Expiry_EnforcedDirectly_ByCancelAsync_WithNoPriorReadOfAnyKind()
+    {
+        var store = BuildStore(proposalExpiryHours: 1);
+        var created = await CreateSampleAsync(store);
+        _time.Advance(TimeSpan.FromHours(2));
+
+        await Assert.ThrowsAsync<InvalidProposalTransitionException>(
+            () => store.CancelAsync(SqlEnvironment.Dev, created.Id, "too late", CancellationToken.None));
+
+        var raw = await File.ReadAllTextAsync(ProposalFilePath(SqlEnvironment.Dev, created.Id));
+        Assert.Contains("\"Status\": \"Expired\"", raw);
+    }
+
+    [Fact]
+    public async Task Expiry_EnforcedDirectly_ByCompleteReviewAsync_WithNoPriorReadOfAnyKind()
+    {
+        var store = BuildStore(proposalExpiryHours: 1);
+        var created = await CreateSampleAsync(store);
+        await store.SubmitForReviewAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        _time.Advance(TimeSpan.FromHours(2));
+
+        // No GetAsync/ListAsync call happens here — CompleteReviewAsync is called directly.
+        await Assert.ThrowsAsync<InvalidProposalTransitionException>(
+            () => store.CompleteReviewAsync(SqlEnvironment.Dev, created.Id, "late review", CancellationToken.None));
+
+        var raw = await File.ReadAllTextAsync(ProposalFilePath(SqlEnvironment.Dev, created.Id));
+        Assert.Contains("\"Status\": \"Expired\"", raw);
+    }
+
+    [Fact]
+    public async Task Expiry_EnforcedDirectly_ByRecordDecisionAsync_WithNoPriorReadOfAnyKind()
+    {
+        var store = BuildStore(proposalExpiryHours: 1);
+        var created = await CreateSampleAsync(store);
+        await store.SubmitForReviewAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        await store.CompleteReviewAsync(SqlEnvironment.Dev, created.Id, "fine", CancellationToken.None);
+        _time.Advance(TimeSpan.FromHours(2));
+
+        // No GetAsync/ListAsync call happens here — the approval attempt is the very first
+        // operation to touch this proposal after it aged out, and it is rejected rather than
+        // silently approving an already-expired proposal.
+        await Assert.ThrowsAsync<InvalidProposalTransitionException>(() => store.RecordDecisionAsync(
+            created.Id, SqlEnvironment.Dev, created.ScriptChecksumHex, ApprovalDecision.Approved, "jane.doe", CancellationToken.None));
+
+        var raw = await File.ReadAllTextAsync(ProposalFilePath(SqlEnvironment.Dev, created.Id));
+        Assert.Contains("\"Status\": \"Expired\"", raw);
+    }
+
+    [Fact]
+    public async Task Expiry_EnforcedDirectly_ByRecordHandoffAsync_WithNoPriorReadOfAnyKind()
+    {
+        // Approved -> Expired is allowed, so an Approved proposal left un-handed-off past the
+        // retention window must still correctly expire the moment handoff is attempted, even
+        // with no prior read.
+        var store = BuildStore(proposalExpiryHours: 1);
+        var created = await CreateSampleAsync(store);
+        await store.SubmitForReviewAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        await store.CompleteReviewAsync(SqlEnvironment.Dev, created.Id, "fine", CancellationToken.None);
+        await store.RecordDecisionAsync(created.Id, SqlEnvironment.Dev, created.ScriptChecksumHex, ApprovalDecision.Approved, "jane.doe", CancellationToken.None);
+        _time.Advance(TimeSpan.FromHours(2));
+
+        await Assert.ThrowsAsync<InvalidProposalTransitionException>(
+            () => store.RecordHandoffAsync(created.Id, SqlEnvironment.Dev, "operator", CancellationToken.None));
+
+        var raw = await File.ReadAllTextAsync(ProposalFilePath(SqlEnvironment.Dev, created.Id));
+        Assert.Contains("\"Status\": \"Expired\"", raw);
+    }
+
+    [Fact]
+    public async Task Expiry_EnforcedDirectly_ByGetAuditLogAsync_WithNoPriorGetOrListCall()
+    {
+        var store = BuildStore(proposalExpiryHours: 1);
+        var created = await CreateSampleAsync(store);
+        _time.Advance(TimeSpan.FromHours(2));
+
+        // Reading the audit log is the first and only operation here — it must still observe
+        // and persist the expiry, and the resulting log must contain the automatic Expired event.
+        var log = await store.GetAuditLogAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        Assert.Contains(log, e => e.EventType == ChangeAuditEventType.Expired);
+
+        var raw = await File.ReadAllTextAsync(ProposalFilePath(SqlEnvironment.Dev, created.Id));
+        Assert.Contains("\"Status\": \"Expired\"", raw);
+    }
+
+    [Fact]
+    public async Task Expiry_EnforcedDirectly_FromDraftStatus_WithNoIntermediateTransitions()
+    {
+        // Regression for the specific bug this review caught: an earlier version of
+        // ProposalTransitions omitted Expired from Draft's (and PendingReview's) allowed
+        // targets, which meant a proposal sitting in Draft could never actually expire no
+        // matter how old it got. This proves Draft itself expires directly.
+        var store = BuildStore(proposalExpiryHours: 1);
+        var created = await CreateSampleAsync(store);
+        _time.Advance(TimeSpan.FromHours(2));
+
+        var fetched = await store.GetAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        Assert.Equal(ProposalStatus.Expired, fetched.Status);
+    }
+
+    [Fact]
+    public async Task Expiry_EnforcedDirectly_FromPendingReviewStatus()
+    {
+        var store = BuildStore(proposalExpiryHours: 1);
+        var created = await CreateSampleAsync(store);
+        await store.SubmitForReviewAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        _time.Advance(TimeSpan.FromHours(2));
+
+        var fetched = await store.GetAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        Assert.Equal(ProposalStatus.Expired, fetched.Status);
+    }
+
+    [Fact]
+    public async Task ExpireAsync_ManualCall_OnAProposalThatAutomaticallyExpiredAtLoadTime_IsIdempotent_NotAThrow()
+    {
+        // ExpireAsync's own LoadAsync call applies automatic expiry before ExpireAsync's
+        // transform runs, so by the time the manual transition would be attempted the proposal
+        // may already be Expired. This must behave as a no-op success, not an
+        // InvalidProposalTransitionException — a human in the approval utility asking to
+        // "expire this" a moment too late should see confirmation, not a confusing error.
+        var store = BuildStore(proposalExpiryHours: 1);
+        var created = await CreateSampleAsync(store);
+        _time.Advance(TimeSpan.FromHours(2));
+
+        var result = await store.ExpireAsync(created.Id, SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.Equal(ProposalStatus.Expired, result.Status);
+
+        // Exactly one Expired audit event — the automatic one — never a duplicate from the
+        // manual call that found nothing further to do.
+        var log = await store.GetAuditLogAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        Assert.Equal(1, log.Count(e => e.EventType == ChangeAuditEventType.Expired));
+    }
+
+    [Fact]
+    public async Task ExpireAsync_ManualCall_BeforeTheRetentionWindowElapses_StillExpiresItManually()
+    {
+        var store = BuildStore(proposalExpiryHours: 100);
+        var created = await CreateSampleAsync(store);
+
+        var result = await store.ExpireAsync(created.Id, SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.Equal(ProposalStatus.Expired, result.Status);
+        var log = await store.GetAuditLogAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        Assert.Contains(log, e => e.EventType == ChangeAuditEventType.Expired && e.Detail == "Manually expired.");
+    }
+
     [Fact]
     public async Task Script_IsPersistedExactly_IncludingMultiStatementContent()
     {
@@ -517,8 +692,12 @@ public sealed class FileChangeProposalStoreTests : IDisposable
 
         var list = await store.ListAsync(SqlEnvironment.Dev, null, CancellationToken.None);
 
-        Assert.DoesNotContain(list, p => p.Id == contended.Id);
-        Assert.Contains(list, p => p.Id == healthy.Id);
+        Assert.DoesNotContain(list.Proposals, p => p.Id == contended.Id);
+        Assert.Contains(list.Proposals, p => p.Id == healthy.Id);
+        Assert.Equal(1, list.OmittedCount);
+        Assert.Single(list.OmittedReasons);
+        Assert.Contains(contended.Id.ToString(), list.OmittedReasons[0]);
+        Assert.Contains("concurrent operation", list.OmittedReasons[0]);
     }
 
     [Fact]
@@ -593,8 +772,12 @@ public sealed class FileChangeProposalStoreTests : IDisposable
 
         var list = await store.ListAsync(SqlEnvironment.Dev, null, CancellationToken.None);
 
-        Assert.DoesNotContain(list, p => p.Id == corrupted.Id);
-        Assert.Contains(list, p => p.Id == healthy.Id);
+        Assert.DoesNotContain(list.Proposals, p => p.Id == corrupted.Id);
+        Assert.Contains(list.Proposals, p => p.Id == healthy.Id);
+        Assert.Equal(1, list.OmittedCount);
+        Assert.Single(list.OmittedReasons);
+        Assert.Contains(corrupted.Id.ToString(), list.OmittedReasons[0]);
+        Assert.Contains("integrity verification", list.OmittedReasons[0]);
     }
 
     [Fact]

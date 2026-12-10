@@ -103,7 +103,7 @@ public class ChangeProposalToolsTests
         gate.Setup(g => g.EnsureCapabilityAsync(SqlEnvironment.Dev, Capability.ChangePreparation, It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
         var store = new Mock<IChangeProposalAuthoring>();
         store.Setup(s => s.ListAsync(SqlEnvironment.Dev, ProposalStatus.PendingApproval, It.IsAny<CancellationToken>()))
-            .ReturnsAsync([]);
+            .ReturnsAsync(ProposalListResult.Complete([]));
 
         var tools = new ChangeProposalTools(store.Object, gate.Object, NewThrottle(), new ErrorSanitizer());
 
