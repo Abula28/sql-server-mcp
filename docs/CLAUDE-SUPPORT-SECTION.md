@@ -3,10 +3,10 @@
 Copy whatever's relevant into your project's own `CLAUDE.md`. Nothing in this repository modifies that project.
 
 ```markdown
-## Database access via SqlServer.ReadOnly.Mcp
+## Database access via SqlServer.Mcp
 
 This project's database schema and business logic (stored procedures, functions, views,
-triggers) can be inspected through the `sqlserver-readonly-mcp` MCP server. It is read-only
+triggers) can be inspected through the `sqlserver-mcp` MCP server. It is read-only
 by construction — database permissions enforce this independently of anything written here.
 
 Rules for any agent (Planner, Coder, Tester, Reviewer) working in this project:

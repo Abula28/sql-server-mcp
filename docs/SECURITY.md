@@ -26,7 +26,7 @@ No single mechanism here is claimed to be sufficient on its own:
   every application-layer control below failed, a correctly provisioned principal cannot
   write to the database.
 - **No arbitrary SQL execution tool exists**, verified by `ToolInventoryTests` in
-  `tests/SqlServer.ReadOnly.Mcp.Tests`. Every tool maps to one fixed, parameterized SQL
+  `tests/SqlServer.Mcp.Tests`. Every tool maps to one fixed, parameterized SQL
   statement.
 - **`ApplicationIntent=ReadOnly` is a routing hint only** — it tells SQL Server to prefer a
   read-only replica where Always On availability groups are configured. It is **not** enforced
@@ -52,8 +52,8 @@ job is to run the live, uncached check and *report* a failure rather than throw 
 call doesn't pay for two extra round trips) and single-flights concurrent revalidation after
 that window expires, so concurrent callers can never race a stale "valid" result past a
 freshly-discovered "invalid" one. A failing result is cached too, so a misconfigured principal
-can't be hammered with repeated validation queries. `tests/SqlServer.ReadOnly.Infrastructure.Tests/PermissionGateTests.cs`
-and `tests/SqlServer.ReadOnly.Mcp.Tests/ToolSupportGatingTests.cs` cover this directly;
+can't be hammered with repeated validation queries. `tests/SqlServer.Mcp.Infrastructure.Tests/PermissionGateTests.cs`
+and `tests/SqlServer.Mcp.Tests/ToolSupportGatingTests.cs` cover this directly;
 `ToolInventoryTests.EveryToolTypeClass_DependsOnThePermissionGate` guards against a future
 tool class being added without the dependency.
 
@@ -76,7 +76,7 @@ back, at runtime.
   itself couldn't run.
 
 Both policies are enforced through the same single function, `PermissionPolicyDecision.Evaluate`
-(`SqlServer.ReadOnly.Core/Security/SecurityAbstractions.cs`) — `PermissionGate` (enforcement)
+(`SqlServer.Mcp.Core/Security/SecurityAbstractions.cs`) — `PermissionGate` (enforcement)
 and `ConnectionDiagnosticsService`/`check_connection` (reporting) both call it, so they can
 never disagree about whether access is permitted. That function also rejects any policy value
 outside the defined `Strict`/`MetadataOnly` enum (e.g. an undefined numeric value that somehow
@@ -149,8 +149,8 @@ certificate trust problem, not a reason to weaken the default posture project-wi
   the absence of any write/mutation tool are all independent of these TLS settings — a
   deliberately downgraded TLS posture on one environment does not weaken any of them.
 
-`tests/SqlServer.ReadOnly.Core.Tests/TlsSecurityWarningsTests.cs`,
-`tests/SqlServer.ReadOnly.Infrastructure.Tests/WindowsCredentialProviderTlsTests.cs`,
+`tests/SqlServer.Mcp.Core.Tests/TlsSecurityWarningsTests.cs`,
+`tests/SqlServer.Mcp.Infrastructure.Tests/WindowsCredentialProviderTlsTests.cs`,
 `EnvironmentRegistryTests`' TLS cases, and `ConnectionDiagnosticsServiceTests`' TLS cases
 cover every supported configuration (secure defaults, `Encrypt: false` alone,
 `TrustServerCertificate: true` alone, both together, and `HostNameInCertificate` alone).
@@ -160,7 +160,7 @@ cover every supported configuration (secure defaults, `Encrypt: false` alone,
 - Default: **Windows Integrated Authentication**. No secret exists anywhere for the MCP
   server to handle.
 - If SQL authentication is required: the password lives only in **Windows Credential
-  Manager**, written once by a human running `SqlServer.ReadOnly.Setup.exe` interactively
+  Manager**, written once by a human running `SqlServer.Mcp.Setup.exe` interactively
   (masked input, never a command-line argument). The MCP server reads it via a Win32 API call
   at connection time and never logs, prints, or returns it.
 - `appsettings.json` contains **only** non-secret routing information: server name, database

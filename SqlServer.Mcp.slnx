@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SqlServer.Mcp.Core/SqlServer.Mcp.Core.csproj" />
+    <Project Path="src/SqlServer.Mcp.Infrastructure/SqlServer.Mcp.Infrastructure.csproj" />
+    <Project Path="src/SqlServer.Mcp/SqlServer.Mcp.csproj" />
+    <Project Path="src/SqlServer.Mcp.Setup/SqlServer.Mcp.Setup.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SqlServer.Mcp.Core.Tests/SqlServer.Mcp.Core.Tests.csproj" />
+    <Project Path="tests/SqlServer.Mcp.Infrastructure.Tests/SqlServer.Mcp.Infrastructure.Tests.csproj" />
+    <Project Path="tests/SqlServer.Mcp.Tests/SqlServer.Mcp.Tests.csproj" />
+  </Folder>
+</Solution>
