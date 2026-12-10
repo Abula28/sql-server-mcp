@@ -144,9 +144,10 @@ convenience that skips human review:
 ## Change-proposal lifecycle and persistence
 
 - **Local file storage, not a database table.** `FileChangeProposalStore` persists proposals
-  and their audit trail as JSON under a configured directory, guarded by a single in-process
-  semaphore. This is adequate for a single developer's local workflow tool; it is not a
-  high-concurrency or multi-writer-safe store, and nothing in this project claims otherwise.
+  and their audit trail as JSON under a configured directory. This is a local developer
+  workflow tool, not a distributed database — it is designed for the concurrency pattern this
+  project actually has (the MCP server and one human running the separate approval utility),
+  not for a large number of simultaneous writers.
 - **The MCP server and the `SqlServer.Mcp.Approval` utility are separate processes** that must
   be configured with the *same* `ChangeProposalsDirectory` to see each other's proposals — this
   is an operational requirement (see README.md), not something this server can verify or
@@ -161,19 +162,26 @@ convenience that skips human review:
   `DatabaseName` on a proposal actually matches the environment's configured `DatabaseName` in
   `appsettings.json` — the proposal's `DatabaseName` is free-text supplied by whoever calls
   `create_change_proposal`, for human-readable identification only.
-- **The in-process semaphore does not protect against a concurrent cross-process write.** The
-  MCP server and `SqlServer.Mcp.Approval` are two separate processes, each independently
-  read-modify-writing the same proposal file; if both act on the same proposal at nearly the
-  same instant (e.g. the MCP server cancels a proposal at the same moment a human records an
-  approval for it), whichever write lands last on disk wins, silently discarding the other.
-  Given this is a low-frequency, human-paced workflow this is an accepted residual risk, not a
-  fixed one — a future phase needing stronger guarantees would need real cross-process locking
-  (e.g. an OS file lock held for the duration of the read-modify-write) or a different store.
-- **The stored checksum is trusted, not re-verified against the stored script, on every read.**
-  `ScriptChecksum.Compute` runs once, at creation, inside this process; nothing in this project
-  ever writes a proposal's script again afterward, so the two can never diverge through any
-  code path this server exposes. If the on-disk JSON file were directly edited outside this
-  server (filesystem-level tampering), `Script` and `ScriptChecksumHex` could be made to
-  disagree with each other without detection — the same trust boundary this project already
-  places on `appsettings.json`/`appsettings.Local.json` applies here: the local filesystem
-  itself is a trusted part of the deployment, not something this server defends against.
+- **Cross-process consistency is now enforced with a real OS-level file lock, not just an
+  in-process semaphore** — see `docs/SECURITY.md` "Cross-process consistency and lost-update
+  prevention" for the full design. The residual limitation is availability, not correctness: if
+  the MCP server and the approval utility contend for the same proposal at the same instant,
+  the second caller waits (bounded by a timeout, default 10 seconds) and then either proceeds
+  against the first caller's already-applied change or — if the wait times out — fails loudly
+  with `ProposalStorageConflictException` having read and written nothing. Given this is a
+  low-frequency, human-paced workflow, occasionally having to retry a call that lost a lock race
+  is an acceptable cost for the correctness guarantee it buys; it is not a defect to fix by
+  retrying automatically inside the store itself, since an automatic retry could plausibly
+  re-apply an action the caller no longer wants given the now-different state.
+- **The stored checksum is re-verified against the stored script on every single load** — not
+  trusted on its own — and a mismatch is rejected outright via `ProposalIntegrityException`
+  rather than returned, repaired, or acted upon; see `docs/SECURITY.md` "Script integrity
+  verification" for exactly what this does and does not defend against. The residual limitation
+  is specifically that this detects *accidental* corruption (a truncated write, a manual edit
+  that forgot to update the checksum, a bit flip), never a capable attacker: SHA-256 alone is an
+  unkeyed hash, not a MAC or a signature, so anyone with write access to the local filesystem
+  could recompute and overwrite the checksum to match tampered content, producing a record that
+  passes this check. The local filesystem hosting `ChangeProposalsDirectory` remains a trusted
+  part of this deployment, exactly like `appsettings.json`/`appsettings.Local.json` and the
+  Windows Credential Manager store — this check exists to catch mistakes, not to extend that
+  trust boundary to a hostile local actor.

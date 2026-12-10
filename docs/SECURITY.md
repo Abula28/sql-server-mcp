@@ -212,6 +212,95 @@ convention:
   This server has no visibility into the organization's deployment mechanism and makes no claim
   about its outcome.
 
+## Cross-process consistency and lost-update prevention
+
+The MCP server and the separate `SqlServer.Mcp.Approval` utility are independent OS processes
+that can act on the same proposal at nearly the same time (the MCP server preparing/cancelling
+while a human is mid-review in the approval utility, or vice versa). `FileChangeProposalStore`
+prevents a lost update or a conflicting lifecycle transition structurally, not by convention:
+
+- **Every operation that can mutate a proposal** (`SubmitForReviewAsync`, `CompleteReviewAsync`,
+  `CancelAsync`, `RecordDecisionAsync`, `RecordHandoffAsync`, `ExpireAsync`, and the automatic
+  expiry check inside `GetAsync`/`ListAsync`) acquires a real OS-level exclusive lock
+  (`FileShare.None`) on a sidecar `.lock` file for that one proposal before doing anything else.
+  `FileShare.None` is enforced by the operating system across every process on the machine —
+  this is genuine cross-process mutual exclusion, not an in-process-only semaphore that a
+  second process could simply ignore.
+- **The proposal's state is always read fresh, AFTER the lock is acquired — never before, and
+  never from a value a caller supplied.** No public method on `FileChangeProposalStore` accepts
+  a previously-loaded `ScriptProposal` and writes it back; every mutating method re-reads the
+  current on-disk record under the lock, validates the requested transition against that fresh
+  state via `ProposalTransitions`, and only then writes. Concretely: if two conflicting
+  transitions race (e.g. one caller cancelling while another simultaneously records an
+  approval), whichever acquires the lock second always observes the first caller's
+  already-applied change and is evaluated against it — `ProposalTransitions` correctly rejects
+  the now-illegal second transition (a terminal status accepts no further transitions). Exactly
+  one of the two wins, regardless of which one happened to run first; neither corrupts the
+  other's effect, and neither is silently lost.
+  (`FileChangeProposalStoreTests.ConcurrentCancelAndApproval_OnTheSamePendingApprovalProposal_ExactlyOneWins_RegardlessOfOrdering`
+  exercises exactly this race directly.)
+- **A failed transition writes nothing.** If the fresh-state check inside the lock rejects the
+  requested transition, the method throws before `SaveAsync` is ever called — the proposal's
+  on-disk content and its audit log are both left completely untouched. There is no
+  partially-applied state to clean up, because nothing partial is ever written.
+  (`FileChangeProposalStoreTests.FailedTransition_NeverAppendsAnAuditEvent_OrChangesStoredState`.)
+- **If the lock cannot be acquired within a bounded time** (default 10 seconds, retried every
+  25ms), the operation throws `ProposalStorageConflictException` having neither read nor written
+  anything — explicitly documented on that exception as safe to simply retry, since "nothing
+  happened" is the only possible outcome of that specific failure mode. The timeout is measured
+  with a real wall-clock `Stopwatch`, independent of the injectable `TimeProvider` used for
+  domain timestamps, so it behaves identically in production regardless of how a test
+  fast-forwards proposal-age/expiry calculations. `ListAsync` treats this one specific failure
+  differently from a single-proposal lookup: a proposal that is contended at the exact moment a
+  listing runs is simply omitted from that listing (it reappears on the next call once the
+  contention clears) rather than failing the entire `list_change_proposals` call over one
+  momentarily busy proposal — the omission is never silently treated as "this proposal doesn't
+  exist" or "its status is X," it is excluded from that one snapshot entirely.
+- **Writes themselves remain atomic** via the existing temp-file-then-`File.Move(overwrite:
+  true)` pattern, so even without the lock, a reader could never observe a torn/partial write —
+  the lock's job is specifically to prevent two WRITERS from racing each other based on stale
+  reads, which atomicity alone does not solve.
+- **What is still a human-paced tradeoff, not a correctness gap:** under real contention, the
+  losing caller's operation fails (either as a rejected transition or, on a lock-acquisition
+  timeout, as `ProposalStorageConflictException`) rather than silently queuing or
+  auto-retrying. For a workflow where every mutation is either an occasional MCP tool call or a
+  human directly operating a terminal, requiring an explicit retry on genuine contention is an
+  acceptable cost for the stronger guarantee that no update is ever silently lost.
+
+## Script integrity verification — what it does and does not defend against
+
+Every load of a proposal (`GetAsync`, `ListAsync`, `GetAuditLogAsync`, and the read step inside
+every mutating operation) recomputes `ScriptChecksum.Compute(proposal.Script)` and compares it
+against the `ScriptChecksumHex` stored alongside it — the stored checksum is never trusted on
+its own. A mismatch, or a file that fails to deserialize as a well-formed proposal at all, is
+rejected via `ProposalIntegrityException` before the record is returned, repaired, or acted
+upon by any status transition. `ListAsync` excludes a corrupted record from its results (rather
+than failing the entire listing) but never includes it as if it were valid;
+`RecordDecisionAsync` and every other mutating method reject a corrupted record outright, even
+when the caller supplies what would otherwise be a matching checksum, because the record itself
+is untrustworthy before any checksum comparison is meaningful.
+
+**What this detects: accidental corruption.** A truncated or interrupted write that somehow
+left a half-updated file, a bit flip, or — most realistically — a human directly editing the
+JSON file's `Script` field (e.g. in a text editor, outside this project's own tools) without
+also recomputing and updating `ScriptChecksumHex` to match. All of these produce a detectable
+mismatch and are rejected.
+
+**What this does NOT defend against: a capable attacker with local filesystem write access.**
+SHA-256 is an unkeyed cryptographic hash, not a message authentication code (MAC) or a digital
+signature. Anyone with the same filesystem write access needed to tamper with `Script` in the
+first place has exactly the same access needed to recompute `ScriptChecksum.Compute` over their
+modified text and overwrite `ScriptChecksumHex` to match it — producing a record that passes
+this check while containing entirely attacker-controlled content. **This check does not, and
+cannot, turn an untrusted local filesystem into a trusted one.** The local filesystem hosting
+`ChangeProposalsDirectory` remains, exactly as `appsettings.json`/`appsettings.Local.json` and
+the Windows Credential Manager store already are elsewhere in this project, a trusted part of
+the deployment — something this server's design assumes is not hostile, not something it
+defends against being hostile. A deployment with a genuine local-attacker threat model would
+need a keyed MAC or a signature verified against a key the attacker cannot also obtain (e.g.
+one held only by the separate approval utility, or external to both processes entirely) — this
+project does not implement that, and does not claim to.
+
 ## Script handling — no keyword filtering, no execution, ever
 
 - **No statement-type restriction.** `create_change_proposal` accepts any SQL text —
