@@ -39,6 +39,15 @@ This file governs any AI agent (Claude Code or otherwise) working **inside this 
 9. **Do not weaken `IErrorSanitizer`, `ISecretRedactor`, or `PermissionValidator`'s fail-closed
    behavior** to make a test pass or a feature more convenient. If a test is failing because
    validation correctly rejects bad input, fix the input, not the validation.
+10. **`PermissionPolicy.ApprovedChanges` and `Capability.ChangePreparation` are authorization
+    architecture, not a feature grant.** Never add a tool that executes, deploys, or applies a
+    database change, under any permission policy, without a separate, explicit decision to do
+    so (see the project's phased change-management plan). Granting `ChangePreparation` through
+    `CapabilityAuthorizer` must never be read as permission to build an execution path — any
+    future change-preparation tool must still only *prepare* an artifact for independent human
+    review, never apply it. Use `CapabilityAuthorizer.IsGranted`/`GrantedCapabilities`
+    (`SqlServer.Mcp.Core/Security/SecurityAbstractions.cs`) to ask what a policy permits —
+    never compare `PermissionPolicy` values directly in a tool or service.
 
 ## Permanent Git workflow (applies to every future session)
 

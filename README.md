@@ -148,25 +148,46 @@ environment:
 **Run this utility yourself, interactively, in your own terminal.** Do not ask Claude Code to
 run it or to supply the password.
 
-### Approving an elevated developer account (`PermissionPolicy: "MetadataOnly"`)
+### Permission policies: `Strict`, `MetadataOnly`, `ApprovedChanges`
 
 Every environment defaults to `"PermissionPolicy": "Strict"` — leave it alone unless you have
-a specific reason not to. The only reason to change it is an existing developer account that
-already holds elevated permissions (e.g. `db_owner`) which a tech lead and DBA have explicitly
-approved for AI-assisted development, and that you don't want to (or can't yet) replace with a
-dedicated least-privilege account. In that case, set in `appsettings.json` (or
-`appsettings.Local.json`) for that specific environment only:
+a specific reason not to. Set it in `appsettings.json` (or `appsettings.Local.json`) for one
+specific environment only; policies are never shared or inferred across Dev/Preprod.
+
+| | `Strict` (default) | `MetadataOnly` | `ApprovedChanges` |
+|---|---|---|---|
+| Metadata inspection tools (list/get procedures, views, tables, etc.) | ✅ | ✅ | ✅ |
+| Elevated principal (e.g. `db_owner`) detected | ❌ blocks access | ⚠️ permitted, loud warning | ⚠️ permitted, loud warning |
+| Failed permission inspection | ❌ blocks access | ❌ blocks access | ❌ blocks access |
+| Change-preparation capability (`ChangePreparation`) granted by policy | ❌ | ❌ | ✅ (granted, but **no tool implements it yet** — see below) |
+| Any tool that executes SQL or mutates the database | ❌ none exists | ❌ none exists | ❌ none exists |
+
+**`ApprovedChanges` does not currently add any new behavior you can call.** This phase
+introduces it as a configuration value and the underlying capability-authorization
+architecture (`CapabilityAuthorizer` in `SqlServer.Mcp.Core.Security`) so that a future phase
+can add change-preparation tools without a breaking redesign. Configuring `ApprovedChanges`
+today only changes what `check_connection` reports (`ChangePreparationPermitted: true`,
+plus an explicit warning that no change-preparation tool exists yet) — the server's actual
+executable surface is identical to `MetadataOnly`.
+
+The only reason to change the policy away from `Strict` today is the same one that justified
+`MetadataOnly`: an existing developer account that already holds elevated permissions (e.g.
+`db_owner`) which a tech lead and DBA have explicitly approved for AI-assisted development, and
+that you don't want to (or can't yet) replace with a dedicated least-privilege account.
 
 ```json
 "PermissionPolicy": "MetadataOnly"
 ```
+```json
+"PermissionPolicy": "ApprovedChanges"
+```
 
-Read `docs/SECURITY.md` "Configurable permission policy" before doing this — it does **not**
-make the underlying SQL Server account read-only; it only changes how this server reports and
-gates on elevated permissions it detects for *its own* tool calls. Any other process using the
-same credential (a `sqlcmd` session, SSMS, your own shell) is unaffected and outside this
-server's security boundary entirely. An unrecognized value in this field (a typo) makes the
-server refuse to start, rather than silently running with a default.
+Read `docs/SECURITY.md` "Configurable permission policy" before setting either non-default
+value — neither one makes the underlying SQL Server account read-only; they only change how
+this server reports and gates on elevated permissions it detects for *its own* tool calls. Any
+other process using the same credential (a `sqlcmd` session, SSMS, your own shell) is
+unaffected and outside this server's security boundary entirely. An unrecognized value in this
+field (a typo) makes the server refuse to start, rather than silently running with a default.
 
 ## 5. Register the MCP server in an existing Claude Code project
 
@@ -231,16 +252,27 @@ If `Code` is `PermissionValidationFailure`, stop and show the DBA the findings i
 before doing anything else with that environment.
 
 The result also reports the permission policy actually in effect: `ConfiguredPermissionPolicy`
-(`"Strict"` or `"MetadataOnly"`), `PermissionInspectionSucceeded` (whether the check itself
-could run at all), `NoElevatedPermissionsDetected` (whether the fixed set of checks found
-nothing — see `docs/LIMITATIONS.md` for why this is deliberately not called "read-only" or
-"least-privilege"), and `MetadataAccessPermitted` (whether the configured policy allows access
-given what was found). Under `MetadataOnly` with an elevated principal, `Succeeded: true` and
-`MetadataAccessPermitted: true` can both be true while `NoElevatedPermissionsDetected: false` —
-that combination means "access is permitted under the policy you explicitly configured," never
-"this principal passed strict least-privilege validation." In that exact case,
-`SecurityWarnings` will always contain the sentence starting "MetadataOnly policy is active." —
-never suppressed, every single call.
+(`"Strict"`, `"MetadataOnly"`, or `"ApprovedChanges"`), `PermissionInspectionSucceeded` (whether
+the check itself could run at all), `NoElevatedPermissionsDetected` (whether the fixed set of
+checks found nothing — see `docs/LIMITATIONS.md` for why this is deliberately not called
+"read-only" or "least-privilege"), and `MetadataAccessPermitted` (whether the configured policy
+allows access given what was found). Under `MetadataOnly` or `ApprovedChanges` with an elevated
+principal, `Succeeded: true` and `MetadataAccessPermitted: true` can both be true while
+`NoElevatedPermissionsDetected: false` — that combination means "access is permitted under the
+policy you explicitly configured," never "this principal passed strict least-privilege
+validation." In that exact case, `SecurityWarnings` will always contain the sentence starting
+"MetadataOnly policy is active." or "ApprovedChanges policy is active." — never suppressed,
+every single call.
+
+The result additionally reports `AvailableCapabilities` (the list of `Capability` values the
+configured policy grants for this call — `["MetadataInspection"]` under `Strict`/`MetadataOnly`,
+`["ChangePreparation", "MetadataInspection"]` under `ApprovedChanges`, empty if access was not
+permitted at all) and `ChangePreparationPermitted` (a convenience boolean for the same thing).
+**A `true` value here means the policy permits that capability — it does not mean a
+change-preparation tool exists.** No version of this server implements one yet; under
+`ApprovedChanges`, `SecurityWarnings` will always additionally contain a sentence starting
+"ApprovedChanges policy is active." making this explicit, every single call, so the capability
+being granted by policy can never be mistaken for a feature being available to use.
 
 ## 8. Test individual metadata tools
 

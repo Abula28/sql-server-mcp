@@ -108,12 +108,28 @@ principal is incapable of writing. Under the `MetadataOnly` policy (see
 since access is permitted there precisely in the case where elevation WAS detected — the field
 name is chosen so that outcome can never be misread as a least-privilege pass.
 
-## Permission policy (`Strict` / `MetadataOnly`)
+## Permission policy (`Strict` / `MetadataOnly` / `ApprovedChanges`)
 
 The policy decision (`PermissionPolicyDecision.Evaluate`) only changes what happens with a
 finding this fixed inspection already produced — it cannot detect anything `PermissionValidator`
 itself wouldn't have found under `Strict` either. If a future way for a principal to hold write
-access exists that the current role/permission checks don't cover, `MetadataOnly` offers no
-additional protection against it beyond what `Strict` already would have missed. The real
-safety boundary for `MetadataOnly` is architectural (this server only ever issues its own fixed
-metadata queries), not the permission inspection.
+access exists that the current role/permission checks don't cover, neither `MetadataOnly` nor
+`ApprovedChanges` offers any additional protection against it beyond what `Strict` already
+would have missed. The real safety boundary for both non-default policies is architectural
+(this server only ever issues its own fixed metadata queries), not the permission inspection.
+
+## Capability model (`CapabilityAuthorizer`) — authorization, not a feature
+
+`ApprovedChanges` grants the `ChangePreparation` capability through `CapabilityAuthorizer`, but
+as of this phase **no MCP tool exists that reads, checks, or acts on that grant.** It is pure
+authorization-architecture groundwork for a future change-management phase. Concretely:
+
+- Configuring `ApprovedChanges` today changes `check_connection`'s reported
+  `AvailableCapabilities`/`ChangePreparationPermitted` fields and adds an explicit security
+  warning — it changes nothing else observable about the server's behavior. The set of callable
+  MCP tools (verified by `ToolInventoryTests`) is identical across all three policies.
+- A future phase that adds change-preparation tools must still independently enforce the
+  existing restrictions (no arbitrary SQL execution, no automatic database mutation, mandatory
+  human approval before any handoff to a deployment mechanism) — `CapabilityAuthorizer` granting
+  `ChangePreparation` is a necessary precondition for such a tool to act, never a substitute for
+  those restrictions.

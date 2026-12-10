@@ -103,7 +103,14 @@ public static class ConnectionOperationTag
 /// reports the inspection's own finding independent of policy. A successful
 /// <see cref="Succeeded"/> under <c>MetadataOnly</c> with <see cref="NoElevatedPermissionsDetected"/>
 /// false means "access is permitted under the policy you explicitly configured," never "the
-/// principal is least-privilege." <see cref="ApplicationEnforcesMetadataOnlyAccess"/> is a fixed
+/// principal is least-privilege." <see cref="AvailableCapabilities"/> and
+/// <see cref="ChangePreparationPermitted"/> report the output of
+/// <see cref="SqlServer.Mcp.Core.Security.CapabilityAuthorizer"/> for this call: which
+/// <see cref="SqlServer.Mcp.Core.Security.Capability"/> values the configured policy grants
+/// given this inspection's outcome, both null whenever permission validation was never reached.
+/// A true <see cref="ChangePreparationPermitted"/> means the policy permits that capability —
+/// it does NOT mean a change-preparation tool exists to exercise it; none does yet.
+/// <see cref="ApplicationEnforcesMetadataOnlyAccess"/> is a fixed
 /// architectural fact (this server only ever issues its own predefined metadata queries) and is
 /// always true regardless of connection outcome — it is reported here so a caller never has to
 /// infer it, not because it varies.
@@ -136,7 +143,9 @@ public sealed record ConnectionDiagnosticResult(
     bool? NoElevatedPermissionsDetected = null,
     bool? MetadataAccessPermitted = null,
     bool ApplicationEnforcesMetadataOnlyAccess = true,
-    IReadOnlyList<string>? PermissionFindings = null);
+    IReadOnlyList<string>? PermissionFindings = null,
+    IReadOnlyList<string>? AvailableCapabilities = null,
+    bool? ChangePreparationPermitted = null);
 
 /// <summary>
 /// Pure, testable generation of the explicit security warnings a configuration implies,

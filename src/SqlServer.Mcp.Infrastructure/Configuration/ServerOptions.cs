@@ -60,10 +60,11 @@ public sealed class EnvironmentConfig
     public string? HostNameInCertificate { get; set; }
 
     /// <summary>
-    /// "Strict" (default) or "MetadataOnly" — see <see cref="SqlServer.Mcp.Core.Security.PermissionPolicy"/>.
-    /// Parsed and validated by <see cref="SqlServer.Mcp.Infrastructure.Configuration.EnvironmentRegistry"/>;
-    /// an unrecognized value fails server startup rather than silently dropping this
-    /// environment or falling back to a default.
+    /// "Strict" (default), "MetadataOnly", or "ApprovedChanges" — see
+    /// <see cref="SqlServer.Mcp.Core.Security.PermissionPolicy"/>. Parsed and validated by
+    /// <see cref="SqlServer.Mcp.Infrastructure.Configuration.EnvironmentRegistry"/>; an
+    /// unrecognized value fails server startup rather than silently dropping this environment
+    /// or falling back to a default.
     /// </summary>
     public string PermissionPolicy { get; set; } = "Strict";
 }

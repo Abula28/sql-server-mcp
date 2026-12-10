@@ -35,3 +35,9 @@ execution, no `Production` environment, no running DBA scripts or the Setup util
 real systems, stdout reserved for MCP protocol frames, mandatory permission inspection,
 full test suite before considering any change complete). `docs/SECURITY.md` and
 `docs/LIMITATIONS.md` have the detailed security model and known gaps.
+
+The `ApprovedChanges` permission policy and `Capability.ChangePreparation` are authorization
+architecture for a future change-management phase, not a feature grant today — never add a
+tool that executes, deploys, or applies a database change under any policy without a separate,
+explicit decision to do so, and never compare `PermissionPolicy` values directly instead of
+going through `CapabilityAuthorizer`.
