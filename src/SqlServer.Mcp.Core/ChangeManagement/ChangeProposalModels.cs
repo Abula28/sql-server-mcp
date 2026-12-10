@@ -33,8 +33,11 @@ public enum ProposalStatus
     /// <summary>A human rejection decision was recorded via <see cref="IChangeApprovalRecorder"/>.</summary>
     Rejected,
 
-    /// <summary>The proposal sat in <see cref="PendingApproval"/> (or earlier) longer than the
-    /// configured retention window without a decision, and was never acted on.</summary>
+    /// <summary>The proposal sat in ANY non-terminal status (<see cref="Draft"/>,
+    /// <see cref="PendingReview"/>, <see cref="PendingApproval"/>, or <see cref="Approved"/>)
+    /// longer than the configured retention window without reaching a terminal outcome.
+    /// Enforced consistently by every operation that loads a proposal — see
+    /// <c>FileChangeProposalStore.LoadAsync</c> — never only by a prior read or listing call.</summary>
     Expired,
 
     /// <summary>Withdrawn by its author before a decision was recorded.</summary>
@@ -54,13 +57,40 @@ public enum ProposalStatus
 /// Fail-closed transition table for <see cref="ProposalStatus"/>. Centralized here so no
 /// individual store implementation or MCP tool re-derives (and risks getting wrong) which
 /// transitions are legal.
+///
+/// <b>Two documented, load-bearing invariants this table enforces — verified directly by
+/// <c>ProposalTransitionsTests</c>, not just by convention:</b>
+/// <list type="bullet">
+/// <item><b>Every non-terminal status (<see cref="ProposalStatus.Draft"/>,
+/// <see cref="ProposalStatus.PendingReview"/>, <see cref="ProposalStatus.PendingApproval"/>,
+/// <see cref="ProposalStatus.Approved"/>) can transition to <see cref="ProposalStatus.Expired"/>.</b>
+/// An earlier version of this table omitted <c>Expired</c> from <c>Draft</c>'s and
+/// <c>PendingReview</c>'s allowed targets, which silently meant a proposal could age forever
+/// in either of those two statuses without ever actually expiring — a real bug, not a
+/// documented design choice, since README.md/docs/SECURITY.md already described expiry as
+/// applying to "any non-terminal status." Fixed here; see
+/// `FileChangeProposalStoreTests.Expiry_*` for the regression coverage.</item>
+/// <item><b>Cancellation is only possible before a human approval decision has been
+/// recorded</b> — <see cref="ProposalStatus.Draft"/>, <see cref="ProposalStatus.PendingReview"/>,
+/// and <see cref="ProposalStatus.PendingApproval"/> can all transition to
+/// <see cref="ProposalStatus.Cancelled"/>, but <see cref="ProposalStatus.Approved"/> cannot —
+/// once a human has approved a proposal, it can only proceed to
+/// <see cref="ProposalStatus.HandedOff"/> or age into <see cref="ProposalStatus.Expired"/>,
+/// never be withdrawn by its author. Earlier prose in this project's own documentation
+/// imprecisely said "any non-terminal status can be cancelled," which did not match this
+/// table; the documentation has been corrected to match this implementation rather than the
+/// other way around, since loosening this table to allow cancelling an already-approved
+/// proposal would let `cancel_change_proposal` — an MCP-tool-reachable, AI-callable
+/// operation — silently retract a decision a human already made, which this project's
+/// approval-integrity model treats as the wrong direction for this specific case to move.</item>
+/// </list>
 /// </summary>
 public static class ProposalTransitions
 {
     private static readonly Dictionary<ProposalStatus, ProposalStatus[]> Allowed = new()
     {
-        [ProposalStatus.Draft] = [ProposalStatus.PendingReview, ProposalStatus.Cancelled],
-        [ProposalStatus.PendingReview] = [ProposalStatus.PendingApproval, ProposalStatus.Cancelled],
+        [ProposalStatus.Draft] = [ProposalStatus.PendingReview, ProposalStatus.Cancelled, ProposalStatus.Expired],
+        [ProposalStatus.PendingReview] = [ProposalStatus.PendingApproval, ProposalStatus.Cancelled, ProposalStatus.Expired],
         [ProposalStatus.PendingApproval] = [ProposalStatus.Approved, ProposalStatus.Rejected, ProposalStatus.Cancelled, ProposalStatus.Expired],
         [ProposalStatus.Approved] = [ProposalStatus.HandedOff, ProposalStatus.Expired],
         // Rejected, Expired, Cancelled, and HandedOff are all terminal: nothing transitions out
@@ -171,12 +201,30 @@ public enum ApprovalDecision
 }
 
 /// <summary>
-/// The record of a human decision, producible only through <see cref="IChangeApprovalRecorder"/>
-/// — a code path no MCP tool in this project is wired to. <see cref="ConfirmedScriptChecksumHex"/>
-/// and <see cref="ConfirmedEnvironment"/> must be supplied by the approver and are checked
-/// against the proposal's own immutable values before the decision is accepted (see
-/// <see cref="ProposalApprovalMismatchException"/>); an approval always refers to the exact
-/// script content and target environment, never to a proposal identifier alone.
+/// The record of a decision, producible only through <see cref="IChangeApprovalRecorder"/> — a
+/// code path no MCP tool in this project is wired to, so no AI conversation can produce one.
+/// <see cref="ConfirmedScriptChecksumHex"/> and <see cref="ConfirmedEnvironment"/> must be
+/// supplied by the approver and are checked against the proposal's own immutable values before
+/// the decision is accepted (see <see cref="ProposalApprovalMismatchException"/>); a decision
+/// always refers to the exact script content and target environment, never to a proposal
+/// identifier alone.
+///
+/// <b>What this guarantees, and what it explicitly does NOT guarantee.</b> This record proves
+/// that <i>something other than an MCP tool call</i> — specifically, a direct, interactive run
+/// of the separate <c>SqlServer.Mcp.Approval</c> console executable — produced this decision,
+/// which is what makes AI self-approval structurally impossible. It does NOT prove, verify, or
+/// authenticate WHO ran that executable. <see cref="ApproverIdentity"/> is free-text the person
+/// running the utility typed at a console prompt — there is no Windows identity check, no
+/// Active Directory/SSO integration, no credential of any kind tied to it, and nothing stops
+/// that text from being incorrect, impersonated, or fabricated by whoever has access to run the
+/// executable. Process separation (a human had to be present to run a separate program in a
+/// separate terminal) is a real, structural control against AI-driven approval; it is NOT, by
+/// itself, human *authentication* or an *authorization* check that the specific person typing
+/// is entitled to approve this specific proposal. An organization relying on this workflow must
+/// supply its own authorization control for WHO is allowed to run
+/// <c>SqlServer.Mcp.Approval</c> at all (e.g. restricting access to the machine/account it runs
+/// under) — this project does not implement, and does not claim to implement, that control.
+/// See `docs/SECURITY.md` "Approval utility identity and authorization boundary."
 /// </summary>
 public sealed record ApprovalRecord(
     Guid ProposalId,
@@ -185,6 +233,24 @@ public sealed record ApprovalRecord(
     ApprovalDecision Decision,
     string ApproverIdentity,
     DateTimeOffset DecidedAtUtc);
+
+/// <summary>
+/// Result of <see cref="IChangeProposalAuthoring.ListAsync"/>: the proposals that were
+/// successfully loaded, plus an explicit, sanitized accounting of anything that was deliberately
+/// omitted (a corrupted record rejected by integrity verification, or a proposal temporarily
+/// unavailable because another operation currently holds its lock) rather than silently
+/// dropped. <see cref="OmittedReasons"/> contains only proposal ids and a fixed, generic reason
+/// phrase per omission — never a raw exception message, a file path, or script content — so it
+/// is always safe to return directly to an MCP caller. An empty <see cref="OmittedReasons"/>
+/// with <see cref="OmittedCount"/> of zero means the listing is complete.
+/// </summary>
+public sealed record ProposalListResult(
+    IReadOnlyList<ScriptProposal> Proposals,
+    int OmittedCount,
+    IReadOnlyList<string> OmittedReasons)
+{
+    public static ProposalListResult Complete(IReadOnlyList<ScriptProposal> proposals) => new(proposals, 0, []);
+}
 
 public enum ChangeAuditEventType
 {

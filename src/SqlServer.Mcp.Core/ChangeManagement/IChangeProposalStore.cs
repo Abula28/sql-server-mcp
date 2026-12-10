@@ -27,7 +27,15 @@ public interface IChangeProposalAuthoring
 
     Task<ScriptProposal> GetAsync(SqlEnvironment environment, Guid proposalId, CancellationToken cancellationToken);
 
-    Task<IReadOnlyList<ScriptProposal>> ListAsync(SqlEnvironment environment, ProposalStatus? statusFilter, CancellationToken cancellationToken);
+    /// <summary>
+    /// Lists proposals for <paramref name="environment"/>, optionally filtered by status. The
+    /// returned <see cref="ProposalListResult"/> never silently drops a record: a corrupted or
+    /// momentarily lock-contended proposal is explicitly accounted for in
+    /// <see cref="ProposalListResult.OmittedCount"/>/<see cref="ProposalListResult.OmittedReasons"/>
+    /// rather than simply being absent from <see cref="ProposalListResult.Proposals"/> with no
+    /// indication anything was skipped.
+    /// </summary>
+    Task<ProposalListResult> ListAsync(SqlEnvironment environment, ProposalStatus? statusFilter, CancellationToken cancellationToken);
 
     Task<ScriptProposal> SubmitForReviewAsync(SqlEnvironment environment, Guid proposalId, CancellationToken cancellationToken);
 
@@ -52,6 +60,14 @@ public interface IChangeProposalAuthoring
 /// *claims* a human approved something is never treated as proof; the only way a proposal's
 /// status actually becomes <see cref="ProposalStatus.Approved"/> is a call through this
 /// interface, made by a human running that separate executable directly.
+///
+/// <b>This interface structurally prevents AI self-approval. It does NOT authenticate who is
+/// calling it.</b> Every identity parameter below (<paramref name="approverIdentity"/> on
+/// <see cref="RecordDecisionAsync"/>, <paramref name="operatorIdentity"/> on
+/// <see cref="RecordHandoffAsync"/>) is free-text supplied by whoever is running the calling
+/// process — there is no authentication behind it. See <see cref="ApprovalRecord"/> and
+/// `docs/SECURITY.md` "Approval utility identity and authorization boundary" for exactly what
+/// is and is not guaranteed.
 /// </summary>
 public interface IChangeApprovalRecorder
 {
@@ -60,6 +76,8 @@ public interface IChangeApprovalRecorder
     /// <paramref name="confirmedScriptChecksumHex"/> or <paramref name="confirmedEnvironment"/>
     /// does not match the proposal's own immutable values — an approval must always refer to
     /// the exact script content and target environment, never to an identifier alone.
+    /// <paramref name="approverIdentity"/> is recorded as supplied, unauthenticated — see this
+    /// interface's own documentation above.
     /// </summary>
     Task<ScriptProposal> RecordDecisionAsync(
         Guid proposalId,

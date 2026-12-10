@@ -40,6 +40,19 @@ namespace SqlServer.Mcp.Infrastructure.ChangeManagement;
 /// evaluated against it, not against stale data. If the lock cannot be acquired within a bounded
 /// time, <see cref="ProposalStorageConflictException"/> is thrown and nothing is read or written
 /// — never a partial operation.
+///
+/// <b>Expiry enforcement.</b> <see cref="LoadAsync"/> — the single read path every public
+/// method ultimately goes through — applies automatic expiry unconditionally on every call, not
+/// only from <see cref="GetAsync"/>/<see cref="ListAsync"/>. Calling, say,
+/// <see cref="SubmitForReviewAsync"/> directly on a proposal that aged out while no one had
+/// read it yet still correctly expires it (and persists that) before the submit transition is
+/// even attempted, which then fails with <see cref="InvalidProposalTransitionException"/> —
+/// expiry never depends on some earlier call having "noticed" it first.
+///
+/// <b>Listing observability.</b> <see cref="ListAsync"/> never silently drops a record: a
+/// corrupted (failed integrity check) or momentarily lock-contended proposal is excluded from
+/// <see cref="ProposalListResult.Proposals"/> but explicitly accounted for in
+/// <see cref="ProposalListResult.OmittedCount"/>/<see cref="ProposalListResult.OmittedReasons"/>.
 /// </summary>
 public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeApprovalRecorder
 {
@@ -120,44 +133,45 @@ public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeA
         => WithProposalLockAsync(environment, proposalId, async () =>
         {
             var file = await LoadAsync(environment, proposalId, cancellationToken).ConfigureAwait(false);
-            file = await ApplyExpiryIfDueAsync(file, cancellationToken).ConfigureAwait(false);
             return file.Proposal;
         }, cancellationToken);
 
-    public async Task<IReadOnlyList<ScriptProposal>> ListAsync(SqlEnvironment environment, ProposalStatus? statusFilter, CancellationToken cancellationToken)
+    public async Task<ProposalListResult> ListAsync(SqlEnvironment environment, ProposalStatus? statusFilter, CancellationToken cancellationToken)
     {
         var directory = EnvironmentDirectory(environment);
         if (!Directory.Exists(directory))
         {
-            return [];
+            return ProposalListResult.Complete([]);
         }
 
         var results = new List<ScriptProposal>();
+        var omittedReasons = new List<string>();
         foreach (var path in Directory.EnumerateFiles(directory, "*.json"))
         {
             var fileName = Path.GetFileNameWithoutExtension(path);
             if (!Guid.TryParse(fileName, out var proposalId))
             {
                 // A file that isn't even named like a proposal id is not something this store
-                // ever wrote — skip it rather than guessing at an identity for it.
+                // ever wrote — skip it silently rather than guessing at an identity for it; it
+                // has no proposal id to report an omission reason against.
                 continue;
             }
 
             ProposalFile file;
             try
             {
-                file = await WithProposalLockAsync(environment, proposalId, async () =>
-                {
-                    var loaded = await LoadAsync(environment, proposalId, cancellationToken).ConfigureAwait(false);
-                    return await ApplyExpiryIfDueAsync(loaded, cancellationToken).ConfigureAwait(false);
-                }, cancellationToken).ConfigureAwait(false);
+                file = await WithProposalLockAsync(environment, proposalId,
+                    () => LoadAsync(environment, proposalId, cancellationToken), cancellationToken)
+                    .ConfigureAwait(false);
             }
             catch (ProposalIntegrityException)
             {
                 // A single corrupted record must never take down the whole listing, and must
-                // never be silently included as if it were valid — it is simply excluded.
-                // GetAsync for this exact id will still (correctly) throw loudly if a caller
-                // asks for it by id specifically.
+                // never be silently included as if it were valid — it is explicitly accounted
+                // for in OmittedReasons rather than just absent with no indication anything was
+                // skipped. GetAsync for this exact id will still (correctly) throw loudly if a
+                // caller asks for it by id specifically.
+                omittedReasons.Add($"Proposal {proposalId}: omitted — failed integrity verification.");
                 continue;
             }
             catch (ProposalNotFoundException)
@@ -165,7 +179,9 @@ public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeA
                 // Benign race: the file existed when we enumerated the directory but was
                 // removed/renamed by the time we acquired the lock (should not happen via any
                 // operation this store exposes, since nothing deletes proposal files, but is
-                // handled defensively rather than assumed impossible).
+                // handled defensively rather than assumed impossible). Not reported as an
+                // omission since, from the caller's point of view, it simply no longer exists —
+                // not that something was skipped.
                 continue;
             }
             catch (ProposalStorageConflictException)
@@ -174,11 +190,12 @@ public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeA
                 // is concurrently mutating this one proposal right now. A listing is a
                 // best-effort snapshot, not a transaction spanning every proposal — rather than
                 // failing the ENTIRE list because exactly one proposal happened to be contended
-                // at this instant, that one proposal is simply omitted from this snapshot; it
-                // will appear again on the next call once the contention has cleared. This
-                // never risks returning stale or incorrect data for the omitted proposal (it is
-                // excluded, not included-with-old-values) and never affects any other proposal
-                // in the same listing.
+                // at this instant, that one proposal is explicitly reported as omitted from
+                // this snapshot; it will appear again on the next call once the contention has
+                // cleared. This never risks returning stale or incorrect data for the omitted
+                // proposal (it is excluded, not included-with-old-values) and never affects any
+                // other proposal in the same listing.
+                omittedReasons.Add($"Proposal {proposalId}: omitted — temporarily unavailable due to a concurrent operation.");
                 continue;
             }
 
@@ -188,7 +205,7 @@ public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeA
             }
         }
 
-        return results.OrderBy(p => p.CreatedAtUtc).ToList();
+        return new ProposalListResult(results.OrderBy(p => p.CreatedAtUtc).ToList(), omittedReasons.Count, omittedReasons);
     }
 
     public Task<ScriptProposal> SubmitForReviewAsync(SqlEnvironment environment, Guid proposalId, CancellationToken cancellationToken)
@@ -265,6 +282,18 @@ public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeA
     public Task<ScriptProposal> ExpireAsync(Guid proposalId, SqlEnvironment environment, CancellationToken cancellationToken)
         => MutateAsync(environment, proposalId, file =>
         {
+            // Idempotent: LoadAsync (inside MutateAsync) already applies automatic expiry to
+            // ANY non-terminal status before this transform ever runs, so by the time control
+            // reaches here the proposal may already be Expired. Re-attempting Expired->Expired
+            // would throw (Expired is terminal — see ProposalTransitions), which would turn a
+            // manual "expire this" request that arrives slightly too late into a confusing
+            // error instead of the no-op it actually is. Only perform (and audit) the
+            // transition when it is still genuinely needed.
+            if (file.Proposal.Status == ProposalStatus.Expired)
+            {
+                return file;
+            }
+
             var updated = file.Proposal.WithStatus(ProposalStatus.Expired);
             var newFile = file with { Proposal = updated };
             Append(newFile, ChangeAuditEventType.Expired, "Manually expired.");
@@ -273,12 +302,13 @@ public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeA
 
     /// <summary>
     /// The one path every mutation goes through: acquire the proposal's exclusive lock, load
-    /// its CURRENT on-disk state (never a stale, caller-supplied copy), run
-    /// <paramref name="transform"/> (which performs the status-transition validation via
-    /// <see cref="ScriptProposal.WithStatus"/> and appends the corresponding audit event) against
-    /// that fresh state, persist the result, and only then release the lock. If
-    /// <paramref name="transform"/> throws (an invalid transition, a checksum mismatch), nothing
-    /// is written and the proposal's on-disk state is left exactly as it was.
+    /// its CURRENT on-disk state (never a stale, caller-supplied copy — and with expiry already
+    /// freshly applied by <see cref="LoadAsync"/>, see below), run <paramref name="transform"/>
+    /// (which performs the status-transition validation via <see cref="ScriptProposal.WithStatus"/>
+    /// and appends the corresponding audit event) against that fresh state, persist the result,
+    /// and only then release the lock. If <paramref name="transform"/> throws (an invalid
+    /// transition, a checksum mismatch), nothing further is written and the proposal's on-disk
+    /// state is left exactly as <see cref="LoadAsync"/> last left it.
     /// </summary>
     private Task<ScriptProposal> MutateAsync(SqlEnvironment environment, Guid proposalId, Func<ProposalFile, ProposalFile> transform, CancellationToken cancellationToken)
         => WithProposalLockAsync(environment, proposalId, async () =>
@@ -291,13 +321,10 @@ public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeA
 
     /// <summary>
     /// Transitions a non-terminal proposal to <see cref="ProposalStatus.Expired"/>, persisting
-    /// the change, whenever it has sat without a decision past the configured retention window.
-    /// Called on every read (always already under this proposal's lock — see
-    /// <see cref="GetAsync"/>/<see cref="ListAsync"/>) so a caller never observes a status that
-    /// silently diverges from what is actually true of the proposal's age. Terminal statuses
-    /// (Rejected, Cancelled, HandedOff) and Expired itself are left alone —
-    /// <see cref="ProposalTransitions"/> would reject re-transitioning them anyway, but this
-    /// check avoids even attempting it.
+    /// the change, whenever it has sat without reaching a terminal outcome past the configured
+    /// retention window. Terminal statuses (Rejected, Cancelled, HandedOff) and Expired itself
+    /// are left alone — <see cref="ProposalTransitions"/> would reject re-transitioning them
+    /// anyway, but this check avoids even attempting it.
     /// </summary>
     private async Task<ProposalFile> ApplyExpiryIfDueAsync(ProposalFile file, CancellationToken cancellationToken)
     {
@@ -319,7 +346,7 @@ public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeA
 
         var expired = proposal.WithStatus(ProposalStatus.Expired);
         var updatedFile = (file with { Proposal = expired }) with { Version = file.Version + 1 };
-        Append(updatedFile, ChangeAuditEventType.Expired, "Expired automatically after exceeding the configured retention window without a decision.");
+        Append(updatedFile, ChangeAuditEventType.Expired, "Expired automatically after exceeding the configured retention window without reaching a terminal outcome.");
         await SaveAsync(updatedFile, cancellationToken).ConfigureAwait(false);
         return updatedFile;
     }
@@ -327,6 +354,20 @@ public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeA
     private void Append(ProposalFile file, ChangeAuditEventType eventType, string detail)
         => file.AuditLog.Add(new ChangeAuditEvent(file.Proposal.Id, eventType, _timeProvider.GetUtcNow(), detail));
 
+    /// <summary>
+    /// The single entry point every operation uses to read a proposal's current state — called
+    /// by <see cref="GetAsync"/>, <see cref="ListAsync"/>, <see cref="GetAuditLogAsync"/>, and
+    /// (via <see cref="MutateAsync"/>) every mutating operation. Applies automatic expiry
+    /// (<see cref="ApplyExpiryIfDueAsync"/>) unconditionally, on every single call, as part of
+    /// the load itself — expiry is therefore enforced identically regardless of which operation
+    /// happens to touch the proposal first, and never depends on a prior <c>GetAsync</c> or
+    /// <c>ListAsync</c> call having already "noticed" it. Concretely: calling
+    /// <c>SubmitForReviewAsync</c> directly on a proposal that aged out while sitting in
+    /// <c>Draft</c>, with NO prior read of any kind, still correctly observes (and persists)
+    /// <c>Expired</c> before the submit transition is even attempted — the attempted submit then
+    /// fails with <see cref="InvalidProposalTransitionException"/>, exactly as it would have if
+    /// a <c>GetAsync</c> had happened to run first.
+    /// </summary>
     private async Task<ProposalFile> LoadAsync(SqlEnvironment environment, Guid proposalId, CancellationToken cancellationToken)
     {
         var path = ProposalFilePath(environment, proposalId);
@@ -335,7 +376,8 @@ public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeA
             throw new ProposalNotFoundException(proposalId);
         }
 
-        return await ReadFileAsync(environment, proposalId, path, cancellationToken).ConfigureAwait(false);
+        var file = await ReadFileAsync(environment, proposalId, path, cancellationToken).ConfigureAwait(false);
+        return await ApplyExpiryIfDueAsync(file, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
