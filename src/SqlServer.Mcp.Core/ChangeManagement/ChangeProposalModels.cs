@@ -236,3 +236,45 @@ public sealed class ProposalApprovalMismatchException(Guid proposalId)
 {
     public Guid ProposalId { get; } = proposalId;
 }
+
+/// <summary>
+/// Raised when a persisted proposal record fails an integrity check — the script's recomputed
+/// SHA-256 checksum does not match the checksum stored alongside it, or the record could not be
+/// parsed as a well-formed proposal at all. A corrupted record is rejected outright: it is never
+/// returned, never silently repaired, and never acted upon by any status transition.
+///
+/// <b>What this does and does not protect against.</b> Recomputing the checksum on every load
+/// detects <i>accidental</i> corruption — a truncated write, a bit flip, a manually edited
+/// <c>Script</c> field where the checksum wasn't (or couldn't be) updated to match. It is
+/// explicitly NOT a defense against a capable attacker with write access to the local
+/// filesystem: SHA-256 alone is an unkeyed hash, not a MAC or a signature, so anyone able to
+/// modify <c>Script</c> is equally able to recompute and overwrite <c>ScriptChecksumHex</c> to
+/// match, producing a record that passes this check while containing attacker-controlled
+/// content. The local filesystem hosting <c>ChangeProposalsDirectory</c> is a trusted part of
+/// this deployment, exactly like `appsettings.json`/`appsettings.Local.json` and the Windows
+/// Credential Manager store — this check exists to catch mistakes and accidental damage, not to
+/// extend that trust boundary to include a hostile actor with local file write access. See
+/// `docs/SECURITY.md` "Script integrity verification — what it does and does not defend
+/// against."
+/// </summary>
+public sealed class ProposalIntegrityException(Guid proposalId, string reason)
+    : Exception($"Change proposal '{proposalId}' failed integrity verification and was rejected: {reason}")
+{
+    public Guid ProposalId { get; } = proposalId;
+}
+
+/// <summary>
+/// Raised by an <see cref="IChangeProposalAuthoring"/>/<see cref="IChangeApprovalRecorder"/>
+/// implementation when it could not complete an operation because it could not obtain
+/// exclusive access to the proposal's backing record within a bounded time — for example,
+/// another process (the MCP server or the separate approval utility) is concurrently reading
+/// or writing the same proposal. This is always thrown BEFORE any read-modify-write sequence
+/// begins or AFTER it has fully failed to start — never after a partial write — so a caller can
+/// safely treat this as "nothing happened" and retry, never as "something may have partially
+/// applied."
+/// </summary>
+public sealed class ProposalStorageConflictException(Guid proposalId)
+    : Exception($"Could not obtain exclusive access to change proposal '{proposalId}' — another operation is in progress. No change was made; it is safe to retry.")
+{
+    public Guid ProposalId { get; } = proposalId;
+}

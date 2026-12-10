@@ -85,8 +85,12 @@ while (true)
                 break;
         }
     }
-    catch (Exception ex) when (ex is ProposalNotFoundException or ProposalApprovalMismatchException)
+    catch (Exception ex) when (ex is ProposalNotFoundException or ProposalApprovalMismatchException
+        or ProposalIntegrityException or ProposalStorageConflictException or InvalidProposalTransitionException)
     {
+        // ProposalStorageConflictException means the MCP server (or another run of this same
+        // utility) is concurrently touching this proposal — nothing was read or written, so
+        // simply retrying the action is safe.
         Console.WriteLine($"Could not complete the action: {ex.Message}");
     }
 
