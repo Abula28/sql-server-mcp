@@ -281,6 +281,90 @@ public class ConnectionDiagnosticsServiceTests
     }
 
     [Fact]
+    public async Task DiagnoseAsync_ApprovedChanges_CleanPrincipal_GrantsMetadataInspectionAndChangePreparation()
+    {
+        var (_, factory, validator, service) = BuildHarness(DevProfile(permissionPolicy: PermissionPolicy.ApprovedChanges));
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new SqlConnection());
+        validator.Setup(v => v.ValidateAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new PermissionValidationResult(true, []));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(nameof(PermissionPolicy.ApprovedChanges), result.ConfiguredPermissionPolicy);
+        Assert.Equal(true, result.MetadataAccessPermitted);
+        Assert.Equal(true, result.ChangePreparationPermitted);
+        Assert.Contains("MetadataInspection", result.AvailableCapabilities!);
+        Assert.Contains("ChangePreparation", result.AvailableCapabilities!);
+        // Granting the capability by policy must still never claim it is implemented/usable.
+        Assert.Contains(result.SecurityWarnings, w => w.Contains("ApprovedChanges policy is active") && w.Contains("no change-preparation tools are implemented"));
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_ApprovedChanges_ElevatedPrincipal_PermitsAccess_ButDoesNotClaimStrictLeastPrivilege()
+    {
+        var (_, factory, validator, service) = BuildHarness(DevProfile(permissionPolicy: PermissionPolicy.ApprovedChanges));
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new SqlConnection());
+        validator.Setup(v => v.ValidateAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PermissionValidationResult(false, ["Principal is a member of db_owner."]));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(true, result.MetadataAccessPermitted);
+        Assert.Equal(false, result.NoElevatedPermissionsDetected);
+        Assert.Equal(true, result.ChangePreparationPermitted);
+        Assert.Contains(result.SecurityWarnings, w => w.Contains("ApprovedChanges policy is active") && w.Contains("elevated permissions") && w.Contains("not read-only"));
+    }
+
+    /// <summary>
+    /// ApprovedChanges must not relax the one thing none of the three policies ever relax: an
+    /// inspection that could not complete at all blocks access identically to Strict, and grants
+    /// no capability — including ChangePreparation, which a naive implementation might
+    /// mistakenly grant "because the policy allows it" without checking the inspection outcome.
+    /// </summary>
+    [Fact]
+    public async Task DiagnoseAsync_ApprovedChanges_InspectionFailure_StillBlocksAccess_AndGrantsNoCapabilities()
+    {
+        var (_, factory, validator, service) = BuildHarness(DevProfile(permissionPolicy: PermissionPolicy.ApprovedChanges));
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new SqlConnection());
+        validator.Setup(v => v.ValidateAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PermissionValidationResult(false, ["Validation could not be completed."], InspectionFailed: true));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(false, result.MetadataAccessPermitted);
+        Assert.Equal(false, result.ChangePreparationPermitted);
+        Assert.Empty(result.AvailableCapabilities!);
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_Strict_DoesNotGrantChangePreparation()
+    {
+        var (_, factory, validator, service) = BuildHarness(DevProfile(permissionPolicy: PermissionPolicy.Strict));
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new SqlConnection());
+        validator.Setup(v => v.ValidateAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new PermissionValidationResult(true, []));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.Equal(false, result.ChangePreparationPermitted);
+        Assert.DoesNotContain("ChangePreparation", result.AvailableCapabilities!);
+    }
+
+    [Fact]
+    public async Task DiagnoseAsync_MetadataOnly_DoesNotGrantChangePreparation()
+    {
+        var (_, factory, validator, service) = BuildHarness(DevProfile(permissionPolicy: PermissionPolicy.MetadataOnly));
+        factory.Setup(f => f.OpenAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new SqlConnection());
+        validator.Setup(v => v.ValidateAsync(SqlEnvironment.Dev, It.IsAny<CancellationToken>())).ReturnsAsync(new PermissionValidationResult(true, []));
+
+        var result = await service.DiagnoseAsync(SqlEnvironment.Dev, CancellationToken.None);
+
+        Assert.Equal(false, result.ChangePreparationPermitted);
+        Assert.DoesNotContain("ChangePreparation", result.AvailableCapabilities!);
+    }
+
+    [Fact]
     public async Task DiagnoseAsync_Strict_CleanPrincipal_ReportsConfiguredPolicyAndNoElevatedPermissions()
     {
         var (_, factory, validator, service) = BuildHarness(DevProfile(permissionPolicy: PermissionPolicy.Strict));

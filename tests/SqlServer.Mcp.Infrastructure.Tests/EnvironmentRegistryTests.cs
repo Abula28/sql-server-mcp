@@ -192,6 +192,35 @@ public class EnvironmentRegistryTests
         Assert.Equal(PermissionPolicy.Strict, preprod.PermissionPolicy);
     }
 
+    [Fact]
+    public void PermissionPolicy_ExplicitApprovedChanges_PropagatesIntoProfile()
+    {
+        var registry = Build(new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Dev"] = new EnvironmentConfig { ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = true, PermissionPolicy = "ApprovedChanges" },
+        });
+
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Dev, out var profile));
+        Assert.Equal(PermissionPolicy.ApprovedChanges, profile.PermissionPolicy);
+    }
+
+    [Fact]
+    public void PermissionPolicy_ApprovedChangesIsIndependentPerEnvironment_AndNeverAssumedForTheOther()
+    {
+        var registry = Build(new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Dev"] = new EnvironmentConfig { ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = true, PermissionPolicy = "ApprovedChanges" },
+            ["Preprod"] = new EnvironmentConfig { ServerName = "preprod-sql", DatabaseName = "AppDb", UseIntegratedAuth = true },
+        });
+
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Dev, out var dev));
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Preprod, out var preprod));
+        Assert.Equal(PermissionPolicy.ApprovedChanges, dev.PermissionPolicy);
+        // Configuring ApprovedChanges for Dev must never leak into Preprod's resolved policy —
+        // each environment's capability authorization is independent.
+        Assert.Equal(PermissionPolicy.Strict, preprod.PermissionPolicy);
+    }
+
     /// <summary>
     /// An invalid PermissionPolicy value must be loud, not quietly absorbed like a missing
     /// server/database name. Constructing the registry — the point where configuration is
@@ -209,6 +238,7 @@ public class EnvironmentRegistryTests
         Assert.Contains("Dev", ex.Message);
         Assert.Contains("Strict", ex.Message);
         Assert.Contains("MetadataOnly", ex.Message);
+        Assert.Contains("ApprovedChanges", ex.Message);
         // The invalid raw value itself must never be echoed back.
         Assert.DoesNotContain("Permissive", ex.Message);
     }

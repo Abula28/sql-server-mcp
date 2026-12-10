@@ -12,6 +12,9 @@ public class PermissionPolicyParserTests
     [InlineData("MetadataOnly", PermissionPolicy.MetadataOnly)]
     [InlineData("metadataonly", PermissionPolicy.MetadataOnly)]
     [InlineData("METADATAONLY", PermissionPolicy.MetadataOnly)]
+    [InlineData("ApprovedChanges", PermissionPolicy.ApprovedChanges)]
+    [InlineData("approvedchanges", PermissionPolicy.ApprovedChanges)]
+    [InlineData("APPROVEDCHANGES", PermissionPolicy.ApprovedChanges)]
     public void TryParse_AcceptsExactKnownValues(string input, PermissionPolicy expected)
     {
         var ok = PermissionPolicyParser.TryParse(input, out var result);
@@ -23,6 +26,7 @@ public class PermissionPolicyParserTests
     [Theory]
     [InlineData("Strictt")]
     [InlineData("Metadata-Only")]
+    [InlineData("Approved-Changes")]
     [InlineData("Permissive")]
     [InlineData("Loose")]
     [InlineData("")]
@@ -119,5 +123,103 @@ public class PermissionPolicyDecisionTests
         var outcome = PermissionPolicyDecision.Evaluate(undefinedPolicy, Elevated());
 
         Assert.False(outcome.AccessPermitted);
+    }
+
+    [Fact]
+    public void ApprovedChanges_Clean_PermitsAccess()
+    {
+        var outcome = PermissionPolicyDecision.Evaluate(PermissionPolicy.ApprovedChanges, Clean());
+
+        Assert.True(outcome.AccessPermitted);
+        Assert.True(outcome.NoElevatedPermissionsDetected);
+    }
+
+    [Fact]
+    public void ApprovedChanges_ElevatedFindings_PermitsAccessButReportsFindingsHonestly()
+    {
+        var outcome = PermissionPolicyDecision.Evaluate(PermissionPolicy.ApprovedChanges, Elevated());
+
+        Assert.True(outcome.AccessPermitted);
+        // Same as MetadataOnly: elevation is downgraded to a warning, but must never be
+        // misreported as "no elevated permissions detected".
+        Assert.False(outcome.NoElevatedPermissionsDetected);
+    }
+
+    [Fact]
+    public void ApprovedChanges_InspectionFailure_StillFailsClosed()
+    {
+        var outcome = PermissionPolicyDecision.Evaluate(PermissionPolicy.ApprovedChanges, InspectionFailure());
+
+        Assert.False(outcome.AccessPermitted);
+    }
+}
+
+public class CapabilityAuthorizerTests
+{
+    private static PermissionPolicyOutcome Permitted(bool noElevatedPermissionsDetected = true)
+        => new(AccessPermitted: true, noElevatedPermissionsDetected);
+
+    private static PermissionPolicyOutcome Blocked()
+        => new(AccessPermitted: false, NoElevatedPermissionsDetected: false);
+
+    [Fact]
+    public void Strict_Permitted_GrantsOnlyMetadataInspection()
+    {
+        var granted = CapabilityAuthorizer.GrantedCapabilities(PermissionPolicy.Strict, Permitted());
+
+        Assert.Equal(new[] { Capability.MetadataInspection }, granted);
+    }
+
+    [Fact]
+    public void MetadataOnly_Permitted_GrantsOnlyMetadataInspection()
+    {
+        var granted = CapabilityAuthorizer.GrantedCapabilities(PermissionPolicy.MetadataOnly, Permitted(noElevatedPermissionsDetected: false));
+
+        Assert.Equal(new[] { Capability.MetadataInspection }, granted);
+        Assert.False(granted.Contains(Capability.ChangePreparation));
+    }
+
+    [Fact]
+    public void ApprovedChanges_Permitted_GrantsMetadataInspectionAndChangePreparation()
+    {
+        var granted = CapabilityAuthorizer.GrantedCapabilities(PermissionPolicy.ApprovedChanges, Permitted());
+
+        Assert.Contains(Capability.MetadataInspection, granted);
+        Assert.Contains(Capability.ChangePreparation, granted);
+        Assert.Equal(2, granted.Count);
+    }
+
+    [Theory]
+    [InlineData(PermissionPolicy.Strict)]
+    [InlineData(PermissionPolicy.MetadataOnly)]
+    [InlineData(PermissionPolicy.ApprovedChanges)]
+    public void AccessNotPermitted_GrantsNoCapabilities_RegardlessOfPolicy(PermissionPolicy policy)
+    {
+        var granted = CapabilityAuthorizer.GrantedCapabilities(policy, Blocked());
+
+        Assert.Empty(granted);
+    }
+
+    [Fact]
+    public void UnknownPolicy_GrantsNoCapabilities_EvenWithAccessPermittedTrue()
+    {
+        // Defensive: PermissionPolicyDecision.Evaluate already forces AccessPermitted to false
+        // for an undefined policy value, but CapabilityAuthorizer must independently fail
+        // closed too, rather than relying solely on the caller having gone through Evaluate.
+        var undefinedPolicy = (PermissionPolicy)99;
+
+        var granted = CapabilityAuthorizer.GrantedCapabilities(undefinedPolicy, Permitted());
+
+        Assert.Empty(granted);
+    }
+
+    [Fact]
+    public void IsGranted_MatchesGrantedCapabilitiesContains()
+    {
+        var outcome = Permitted();
+
+        Assert.True(CapabilityAuthorizer.IsGranted(PermissionPolicy.ApprovedChanges, outcome, Capability.ChangePreparation));
+        Assert.False(CapabilityAuthorizer.IsGranted(PermissionPolicy.Strict, outcome, Capability.ChangePreparation));
+        Assert.False(CapabilityAuthorizer.IsGranted(PermissionPolicy.MetadataOnly, outcome, Capability.ChangePreparation));
     }
 }
