@@ -28,6 +28,9 @@ public sealed class FileChangeProposalStoreTests : IDisposable
     private FileChangeProposalStore BuildStore(int proposalExpiryHours = 168)
         => new(Options.Create(new ServerRootOptions { ChangeProposalsDirectory = _directory, ProposalExpiryHours = proposalExpiryHours }), _time);
 
+    private FileChangeProposalStore BuildStore(TimeSpan lockTimeout, TimeSpan lockRetryDelay)
+        => new(Options.Create(new ServerRootOptions { ChangeProposalsDirectory = _directory, ProposalExpiryHours = 168 }), _time, lockTimeout, lockRetryDelay);
+
     private static Task<ScriptProposal> CreateSampleAsync(FileChangeProposalStore store, SqlEnvironment environment = SqlEnvironment.Dev, string script = "UPDATE dbo.Widgets SET IsActive = 0 WHERE Id = 1;")
         => store.CreateAsync(
             environment, "AppDb", script,
@@ -366,5 +369,262 @@ public sealed class FileChangeProposalStoreTests : IDisposable
         var fetched = await store.GetAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
 
         Assert.Equal(multiStatement, fetched.Script);
+    }
+
+    private string ProposalFilePath(SqlEnvironment environment, Guid proposalId)
+        => Path.Combine(_directory, environment.ToString(), $"{proposalId:D}.json");
+
+    // ---------------------------------------------------------------------------------------
+    // Cross-process consistency: lost-update prevention and conflicting lifecycle transitions.
+    // Each concurrent Task below opens its own FileStream handle on the SAME sidecar .lock
+    // file; FileShare.None is an OS-enforced sharing violation regardless of which process (or,
+    // as here, which concurrent Task within one process) is attempting it, so this genuinely
+    // exercises the same mutual-exclusion mechanism that would serialize the real MCP server
+    // and the separate Approval utility against each other.
+    // ---------------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task ConcurrentCancelAttempts_ExactlyOneSucceeds_OthersRejectedWithoutCorruption()
+    {
+        var store = BuildStore();
+        var created = await CreateSampleAsync(store);
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(async _ =>
+        {
+            try
+            {
+                await store.CancelAsync(SqlEnvironment.Dev, created.Id, "concurrent cancel attempt", CancellationToken.None);
+                return (Succeeded: true, Exception: (Exception?)null);
+            }
+            catch (InvalidProposalTransitionException ex)
+            {
+                return (Succeeded: false, Exception: (Exception?)ex);
+            }
+        }));
+
+        Assert.Equal(1, results.Count(r => r.Succeeded));
+        Assert.Equal(7, results.Count(r => !r.Succeeded));
+        Assert.All(results.Where(r => !r.Succeeded), r => Assert.IsType<InvalidProposalTransitionException>(r.Exception));
+
+        var final = await store.GetAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        Assert.Equal(ProposalStatus.Cancelled, final.Status);
+
+        // No lost update AND no corruption: exactly one Cancelled audit event, not eight.
+        var log = await store.GetAuditLogAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        Assert.Equal(1, log.Count(e => e.EventType == ChangeAuditEventType.Cancelled));
+    }
+
+    [Fact]
+    public async Task ConcurrentCancelAndApproval_OnTheSamePendingApprovalProposal_ExactlyOneWins_RegardlessOfOrdering()
+    {
+        // Cancel (PendingApproval -> Cancelled) and Approve (PendingApproval -> Approved) are
+        // BOTH individually valid from PendingApproval, so this is a genuine race, not a
+        // same-operation retry — but neither remains valid once the OTHER has applied
+        // (Cancelled has no outgoing transitions; Approved's only outgoing transitions are
+        // HandedOff/Expired, never Cancelled), so exactly one must win no matter which of the
+        // two the lock lets through first.
+        var store = BuildStore();
+        var created = await CreateSampleAsync(store);
+        await store.SubmitForReviewAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        await store.CompleteReviewAsync(SqlEnvironment.Dev, created.Id, "fine", CancellationToken.None);
+
+        var cancel = Task.Run(() => store.CancelAsync(SqlEnvironment.Dev, created.Id, "racing cancel", CancellationToken.None));
+        var approve = Task.Run(() => store.RecordDecisionAsync(created.Id, SqlEnvironment.Dev, created.ScriptChecksumHex, ApprovalDecision.Approved, "jane.doe", CancellationToken.None));
+
+        var outcomes = await Task.WhenAll(
+            cancel.ContinueWith(t => t.IsCompletedSuccessfully),
+            approve.ContinueWith(t => t.IsCompletedSuccessfully));
+
+        // Exactly one of the two conflicting transitions wins — the lock serializes them and
+        // the loser's fresh, lock-protected re-read of status causes ProposalTransitions to
+        // reject it; it must never be the case that both silently "succeed" against stale data,
+        // and never the case that both fail either.
+        Assert.Equal(1, outcomes.Count(ok => ok));
+
+        var final = await store.GetAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        Assert.Contains(final.Status, new[] { ProposalStatus.Approved, ProposalStatus.Cancelled });
+
+        // No corruption: the audit log reflects exactly the one decision that actually won,
+        // never both, never neither.
+        var log = await store.GetAuditLogAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        var terminalEvents = log.Count(e => e.EventType is ChangeAuditEventType.Approved or ChangeAuditEventType.Cancelled);
+        Assert.Equal(1, terminalEvents);
+    }
+
+    [Fact]
+    public async Task FailedTransition_NeverAppendsAnAuditEvent_OrChangesStoredState()
+    {
+        var store = BuildStore();
+        var created = await CreateSampleAsync(store);
+        await store.CancelAsync(SqlEnvironment.Dev, created.Id, "withdraw it", CancellationToken.None);
+        var logBefore = await store.GetAuditLogAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+
+        // Cancelled is terminal — submitting for review must fail, and fail WITHOUT touching
+        // the stored proposal or its audit log at all.
+        await Assert.ThrowsAsync<InvalidProposalTransitionException>(
+            () => store.SubmitForReviewAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None));
+
+        var after = await store.GetAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        var logAfter = await store.GetAuditLogAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+
+        Assert.Equal(ProposalStatus.Cancelled, after.Status);
+        Assert.Equal(logBefore.Count, logAfter.Count);
+    }
+
+    [Fact]
+    public async Task LockContention_AnotherHolderOfTheLockFile_ThrowsStorageConflict_WithoutReadingOrWriting()
+    {
+        var store = BuildStore(lockTimeout: TimeSpan.FromMilliseconds(300), lockRetryDelay: TimeSpan.FromMilliseconds(20));
+        var created = await CreateSampleAsync(store);
+        var lockPath = ProposalFilePath(SqlEnvironment.Dev, created.Id) + ".lock";
+
+        // Simulates the lock being held by a concurrent operation (in the real deployment, by
+        // the other process) for longer than this call is willing to wait.
+        var externalHold = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+        ProposalStorageConflictException ex;
+        try
+        {
+            ex = await Assert.ThrowsAsync<ProposalStorageConflictException>(
+                () => store.CancelAsync(SqlEnvironment.Dev, created.Id, "should not apply", CancellationToken.None));
+        }
+        finally
+        {
+            // Release the simulated external holder BEFORE verifying state — GetAsync itself
+            // also takes this same proposal's lock (it may need to write through an expiry
+            // check), so it would otherwise legitimately see the same contention this test is
+            // deliberately creating.
+            await externalHold.DisposeAsync();
+        }
+
+        Assert.Equal(created.Id, ex.ProposalId);
+
+        // Confirm NOTHING was read or written during the failed attempt: the proposal's status
+        // is exactly what it was before, once the (now-released) contention is gone.
+        var afterAttempt = await store.GetAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        Assert.Equal(ProposalStatus.Draft, afterAttempt.Status);
+    }
+
+    [Fact]
+    public async Task ListAsync_OneProposalUnderExternalLockContention_IsOmitted_ButOthersAreStillReturned_WithoutThrowing()
+    {
+        var store = BuildStore(lockTimeout: TimeSpan.FromMilliseconds(200), lockRetryDelay: TimeSpan.FromMilliseconds(20));
+        var contended = await CreateSampleAsync(store);
+        var healthy = await CreateSampleAsync(store, script: "SELECT 1;");
+        var lockPath = ProposalFilePath(SqlEnvironment.Dev, contended.Id) + ".lock";
+
+        await using var externalHold = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+        var list = await store.ListAsync(SqlEnvironment.Dev, null, CancellationToken.None);
+
+        Assert.DoesNotContain(list, p => p.Id == contended.Id);
+        Assert.Contains(list, p => p.Id == healthy.Id);
+    }
+
+    [Fact]
+    public async Task LockContention_Resolves_OnceTheOtherHolderReleases()
+    {
+        var store = BuildStore(lockTimeout: TimeSpan.FromSeconds(5), lockRetryDelay: TimeSpan.FromMilliseconds(20));
+        var created = await CreateSampleAsync(store);
+        var lockPath = ProposalFilePath(SqlEnvironment.Dev, created.Id) + ".lock";
+
+        var externalHold = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var cancelTask = store.CancelAsync(SqlEnvironment.Dev, created.Id, "retried after contention", CancellationToken.None);
+
+        await Task.Delay(100);
+        await externalHold.DisposeAsync();
+
+        var result = await cancelTask;
+        Assert.Equal(ProposalStatus.Cancelled, result.Status);
+    }
+
+    [Fact]
+    public async Task Version_IncrementsOnEveryMutation_AndIsStableAcrossPureReads()
+    {
+        var store = BuildStore();
+        var created = await CreateSampleAsync(store);
+        await store.GetAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        await store.GetAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+
+        var rawBeforeMutation = await File.ReadAllTextAsync(ProposalFilePath(SqlEnvironment.Dev, created.Id));
+        Assert.Contains("\"Version\": 1", rawBeforeMutation);
+
+        await store.SubmitForReviewAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+
+        var rawAfterMutation = await File.ReadAllTextAsync(ProposalFilePath(SqlEnvironment.Dev, created.Id));
+        Assert.Contains("\"Version\": 2", rawAfterMutation);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Script integrity validation: the stored checksum is never trusted on its own. These
+    // tests write directly to the on-disk file — simulating accidental corruption or an
+    // external edit — bypassing the store's own API entirely, which is the only way to produce
+    // the mismatch this check exists to catch.
+    // ---------------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task GetAsync_ScriptDoesNotMatchItsStoredChecksum_ThrowsIntegrityException_AndNeverReturnsTheRecord()
+    {
+        var store = BuildStore();
+        var created = await CreateSampleAsync(store);
+        var path = ProposalFilePath(SqlEnvironment.Dev, created.Id);
+        var raw = await File.ReadAllTextAsync(path);
+
+        // Mutate ONLY the Script field's text, leaving ScriptChecksumHex exactly as it was —
+        // this is precisely the "content and checksum disagree" scenario the check exists for.
+        var tampered = raw.Replace("IsActive = 0", "IsActive = 1");
+        Assert.NotEqual(raw, tampered);
+        await File.WriteAllTextAsync(path, tampered);
+
+        await Assert.ThrowsAsync<ProposalIntegrityException>(
+            () => store.GetAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ListAsync_OneCorruptedRecordAmongMany_IsSkipped_ButOthersAreStillReturned()
+    {
+        var store = BuildStore();
+        var corrupted = await CreateSampleAsync(store);
+        var healthy = await CreateSampleAsync(store, script: "SELECT 1;");
+
+        var path = ProposalFilePath(SqlEnvironment.Dev, corrupted.Id);
+        var raw = await File.ReadAllTextAsync(path);
+        await File.WriteAllTextAsync(path, raw.Replace("IsActive = 0", "IsActive = 1"));
+
+        var list = await store.ListAsync(SqlEnvironment.Dev, null, CancellationToken.None);
+
+        Assert.DoesNotContain(list, p => p.Id == corrupted.Id);
+        Assert.Contains(list, p => p.Id == healthy.Id);
+    }
+
+    [Fact]
+    public async Task GetAsync_UnparseableFileContent_ThrowsIntegrityException_RatherThanAnUnrelatedCrash()
+    {
+        var store = BuildStore();
+        var created = await CreateSampleAsync(store);
+        var path = ProposalFilePath(SqlEnvironment.Dev, created.Id);
+
+        await File.WriteAllTextAsync(path, "{ this is not valid json at all");
+
+        await Assert.ThrowsAsync<ProposalIntegrityException>(
+            () => store.GetAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task RecordDecisionAsync_AgainstACorruptedRecord_RejectsOutright_NeverRecordsADecision()
+    {
+        var store = BuildStore();
+        var created = await CreateSampleAsync(store);
+        await store.SubmitForReviewAsync(SqlEnvironment.Dev, created.Id, CancellationToken.None);
+        await store.CompleteReviewAsync(SqlEnvironment.Dev, created.Id, "fine", CancellationToken.None);
+
+        var path = ProposalFilePath(SqlEnvironment.Dev, created.Id);
+        var raw = await File.ReadAllTextAsync(path);
+        await File.WriteAllTextAsync(path, raw.Replace("IsActive = 0", "IsActive = 1"));
+
+        // Even supplying the (now-stale, pre-tampering) original checksum must not succeed —
+        // the record itself is rejected before a checksum comparison is even meaningful.
+        await Assert.ThrowsAsync<ProposalIntegrityException>(() => store.RecordDecisionAsync(
+            created.Id, SqlEnvironment.Dev, created.ScriptChecksumHex, ApprovalDecision.Approved, "jane.doe", CancellationToken.None));
     }
 }

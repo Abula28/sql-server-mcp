@@ -193,3 +193,31 @@ public class CapabilityNotPermittedExceptionTests
         Assert.Contains("ChangePreparation", ex.Message);
     }
 }
+
+public class ProposalIntegrityExceptionTests
+{
+    [Fact]
+    public void Message_IdentifiesTheProposalAndTheReason()
+    {
+        var id = Guid.NewGuid();
+        var ex = new ProposalIntegrityException(id, "the persisted script does not match its recorded checksum.");
+
+        Assert.Equal(id, ex.ProposalId);
+        Assert.Contains(id.ToString(), ex.Message);
+        Assert.Contains("does not match its recorded checksum", ex.Message);
+    }
+}
+
+public class ProposalStorageConflictExceptionTests
+{
+    [Fact]
+    public void Message_IdentifiesTheProposal_AndStatesItIsSafeToRetry()
+    {
+        var id = Guid.NewGuid();
+        var ex = new ProposalStorageConflictException(id);
+
+        Assert.Equal(id, ex.ProposalId);
+        Assert.Contains(id.ToString(), ex.Message);
+        Assert.Contains("safe to retry", ex.Message);
+    }
+}
