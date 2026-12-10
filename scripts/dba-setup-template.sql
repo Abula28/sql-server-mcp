@@ -1,5 +1,5 @@
 /* ============================================================================================
-   SqlServer.ReadOnly.Mcp — Least-Privilege Database Principal Setup Template
+   SqlServer.Mcp — Least-Privilege Database Principal Setup Template
    ============================================================================================
 
    STATUS: TEMPLATE ONLY. NOT EXECUTED BY THIS TOOL, BY CLAUDE CODE, OR BY ANY AGENT.

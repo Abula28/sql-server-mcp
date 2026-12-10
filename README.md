@@ -1,4 +1,4 @@
-# SqlServer.ReadOnly.Mcp
+# SqlServer.Mcp
 
 A local, read-only Model Context Protocol (MCP) server that lets Claude Code inspect SQL
 Server database metadata and business logic (stored procedures, functions, views, triggers,
@@ -10,16 +10,16 @@ See `docs/SECURITY.md` for the full security model and `docs/LIMITATIONS.md` for
 ## Project structure
 
 ```
-SqlServer.ReadOnly.Mcp/
+SqlServer.Mcp/
     src/
-        SqlServer.ReadOnly.Core/            domain models, SqlEnvironment enum, interfaces
-        SqlServer.ReadOnly.Infrastructure/   SQL Server access, credentials, security
-        SqlServer.ReadOnly.Mcp/              MCP server host + tool definitions (stdio)
-        SqlServer.ReadOnly.Setup/            manual credential provisioning utility
+        SqlServer.Mcp.Core/            domain models, SqlEnvironment enum, interfaces
+        SqlServer.Mcp.Infrastructure/   SQL Server access, credentials, security
+        SqlServer.Mcp/              MCP server host + tool definitions (stdio)
+        SqlServer.Mcp.Setup/            manual credential provisioning utility
     tests/
-        SqlServer.ReadOnly.Core.Tests/
-        SqlServer.ReadOnly.Infrastructure.Tests/
-        SqlServer.ReadOnly.Mcp.Tests/
+        SqlServer.Mcp.Core.Tests/
+        SqlServer.Mcp.Infrastructure.Tests/
+        SqlServer.Mcp.Tests/
     scripts/
         dba-setup-template.sql              reviewed-by-DBA, manually executed only
     docs/
@@ -33,7 +33,7 @@ SqlServer.ReadOnly.Mcp/
 ## 1. Build the solution
 
 ```powershell
-cd ~\path\to\SqlServer.Readonly.Mcp
+cd ~\path\to\SqlServer.Mcp
 dotnet build
 ```
 
@@ -49,12 +49,12 @@ entry — no real database or real credential is ever used.
 ## 3. Publish the MCP server
 
 ```powershell
-dotnet publish src\SqlServer.ReadOnly.Mcp\SqlServer.ReadOnly.Mcp.csproj `
+dotnet publish src\SqlServer.Mcp\SqlServer.Mcp.csproj `
     -c Release -r win-x64 --self-contained false `
-    -o ~\path\to\SqlServer.Readonly.Mcp\publish\mcp
+    -o ~\path\to\SqlServer.Mcp\publish\mcp
 ```
 
-This produces `SqlServer.ReadOnly.Mcp.exe` and `appsettings.json` in the `publish\mcp`
+This produces `SqlServer.Mcp.exe` and `appsettings.json` in the `publish\mcp`
 folder. **Edit `appsettings.json` there** to set the real (non-secret) `ServerName` and
 `DatabaseName` for Dev and Preprod — see the template already in the file.
 
@@ -73,7 +73,7 @@ Dev server name:
 
 ```json
 {
-  "SqlServerReadOnlyMcp": {
+  "SqlServerMcp": {
     "Environments": {
       "Dev": { "ServerName": "my-local-sql-instance", "DatabaseName": "AppDb_Dev" }
     }
@@ -99,7 +99,7 @@ codes from `check_connection`), the secure fix is almost always `HostNameInCerti
 
 ```json
 {
-  "SqlServerReadOnlyMcp": {
+  "SqlServerMcp": {
     "Environments": {
       "Dev": { "HostNameInCertificate": "the-name-the-certificate-was-actually-issued-for" }
     }
@@ -129,11 +129,11 @@ setup), skip this step entirely** — there is nothing to provision.
 If an environment requires SQL authentication:
 
 ```powershell
-dotnet publish src\SqlServer.ReadOnly.Setup\SqlServer.ReadOnly.Setup.csproj `
+dotnet publish src\SqlServer.Mcp.Setup\SqlServer.Mcp.Setup.csproj `
     -c Release -r win-x64 --self-contained false `
-    -o ~\path\to\SqlServer.Readonly.Mcp\publish\setup
+    -o ~\path\to\SqlServer.Mcp\publish\setup
 
-~\path\to\SqlServer.Readonly.Mcp\publish\setup\SqlServer.ReadOnly.Setup.exe
+~\path\to\SqlServer.Mcp\publish\setup\SqlServer.Mcp.Setup.exe
 ```
 
 Follow the interactive prompts (masked password input). This writes the credential to
@@ -174,8 +174,8 @@ From the root of the *other* project, register the server with **`--scope local`
 default if `--scope` is omitted — shown explicitly here for clarity):
 
 ```powershell
-claude mcp add sqlserver-readonly-mcp --scope local -- `
-    "~\path\to\SqlServer.Readonly.Mcp\publish\mcp\SqlServer.ReadOnly.Mcp.exe"
+claude mcp add sqlserver-mcp --scope local -- `
+    "~\path\to\SqlServer.Mcp\publish\mcp\SqlServer.Mcp.exe"
 ```
 
 **Use `local`, not `project`.** `--scope project` writes the entry to that project's
@@ -255,17 +255,17 @@ Examples, from within Claude Code once the server is registered:
 Or directly via the standalone test harness in this repo:
 
 ```powershell
-cd src\SqlServer.ReadOnly.Mcp\bin\Debug\net10.0
+cd src\SqlServer.Mcp\bin\Debug\net10.0
 '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}' | Out-File -Encoding utf8 req.jsonl
 '{"jsonrpc":"2.0","method":"notifications/initialized"}' | Out-File -Append -Encoding utf8 req.jsonl
 '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | Out-File -Append -Encoding utf8 req.jsonl
-Get-Content req.jsonl | dotnet SqlServer.ReadOnly.Mcp.dll
+Get-Content req.jsonl | dotnet SqlServer.Mcp.dll
 ```
 
 ## 9. Removing or disabling the MCP server
 
 ```powershell
-claude mcp remove sqlserver-readonly-mcp --scope local
+claude mcp remove sqlserver-mcp --scope local
 ```
 
 Or inspect/edit the entry directly in your own `~/.claude.json` (Windows:
@@ -286,3 +286,34 @@ Or inspect/edit the entry directly in your own `~/.claude.json` (Windows:
 
 No agent role should ever need a tool this server doesn't provide to read database structure
 or logic. If one seems necessary, that's a sign the request should go to a human DBA instead.
+
+## Migrating an existing installation from `sql-server-readonly-mcp`
+
+This project was renamed from `sql-server-readonly-mcp` (namespace `SqlServer.ReadOnly.*`) to
+`sql-server-mcp` (namespace `SqlServer.Mcp.*`). If you already have the old version checked
+out and registered:
+
+1. **Windows Credential Manager entries are unaffected.** The rename only changed .NET
+   namespaces, project/assembly names, and the `appsettings.json` configuration section key —
+   it never touched `WindowsCredentialProvider`'s lookup mechanism or any credential you
+   previously stored. An existing `CredentialKey` value keeps working with no changes.
+2. **The `appsettings.json`/`appsettings.Local.json` top-level configuration section was
+   renamed** from `SqlServerReadOnlyMcp` to `SqlServerMcp`. If you maintain a local
+   `appsettings.Local.json` override, rename that key — the rest of the shape
+   (`Environments`, `ServerName`, `PermissionPolicy`, TLS settings, etc.) is unchanged.
+3. **Re-publish** both the MCP server and (if used) the Setup utility from this repo's new
+   project paths (`src\SqlServer.Mcp\SqlServer.Mcp.csproj`,
+   `src\SqlServer.Mcp.Setup\SqlServer.Mcp.Setup.csproj`) — the old `SqlServer.ReadOnly.Mcp.exe`
+   build artifacts are no longer produced and should be deleted from your `publish\` folder.
+4. **Re-register the MCP server under its new name.** The old registration
+   (`sqlserver-readonly-mcp`) still points at the old `.exe` path and will not pick up the
+   rename automatically:
+   ```powershell
+   claude mcp remove sqlserver-readonly-mcp --scope local
+   claude mcp add sqlserver-mcp --scope local -- `
+       "~\path\to\sql-server-mcp\publish\mcp\SqlServer.Mcp.exe"
+   ```
+5. **The GitHub repository itself has not been renamed** (still
+   `Abula28/sql-server-readonly-mcp` at the time of writing). Renaming a GitHub repository is a
+   deliberate decision for the repository owner to make separately — see the note in
+   `CLAUDE.md` — and isn't performed automatically by this change.
