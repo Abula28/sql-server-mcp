@@ -216,9 +216,11 @@ This section describes exactly what is implemented today. It is a change-*prepar
 ```
 Draft --submit--> PendingReview --review complete--> PendingApproval --?--> Approved --handoff--> HandedOff
   |                    |                                   |                   |
-  +------cancel--------+------------cancel-----------------+                 (expires)
+  +------cancel--------+------------cancel-----------------+                   |
+  |                    |                                   |                   |
+  +------expires-------+--------------expires---------------+------expires------+
                                                              |
-                                                        Rejected / Expired
+                                                        Rejected
 ```
 
 - **Draft → PendingReview → PendingApproval**: `create_change_proposal`, `submit_change_proposal_for_review`,
@@ -231,10 +233,23 @@ Draft --submit--> PendingReview --review complete--> PendingApproval --?--> Appr
   MCP tool can reach this step.** An MCP tool argument that merely claims "a human approved
   this" is never treated as proof — this is enforced structurally (the approval-recording
   interface is never even registered in the MCP server's dependency injection container), not
-  just by convention.
-- **Any non-terminal status → Expired**: automatic, computed whenever a proposal is read, once
-  it has aged past `ProposalExpiryHours` (default 168 = 7 days) without a decision.
-- `cancel_change_proposal` withdraws a proposal from any non-terminal status.
+  just by convention. See "Approval utility identity and authorization boundary" below for the
+  important caveat on exactly what this does and does not guarantee about *who* ran it.
+- **`cancel_change_proposal` only withdraws `Draft`, `PendingReview`, or `PendingApproval`
+  proposals** — once a human has recorded an `Approved` decision, the proposal can no longer be
+  cancelled by its author (an MCP tool call); it can only proceed to `HandedOff` or age into
+  `Expired`. This is a deliberate, narrower rule than "any non-terminal status" — allowing an
+  AI-callable tool to retract an already-made human decision was judged the wrong direction for
+  this one case to move.
+- **`Draft`, `PendingReview`, `PendingApproval`, or `Approved` → `Expired`**: automatic, once a
+  proposal has aged past `ProposalExpiryHours` (default 168 = 7 days) since creation without
+  reaching a terminal outcome. Enforced identically by every operation that touches the
+  proposal — `get_change_proposal`, `list_change_proposals`, `submit_change_proposal_for_review`,
+  `complete_change_proposal_review`, `cancel_change_proposal`, `get_change_proposal_audit_log`,
+  and the approval utility's approve/reject/handoff actions all apply it fresh, every time; it
+  never depends on some earlier call having already "noticed" the proposal aged out. Calling any
+  of those on an already-expired proposal both persists `Expired` (if it hadn't been already)
+  and then correctly rejects the originally requested transition.
 
 **What a proposal contains**: a unique id, target environment/database, the exact script text,
 its SHA-256 checksum, purpose, expected effects, identified risks, affected objects (best
@@ -243,6 +258,12 @@ rollback instructions plus an explicit `hasReliableRollback` flag (defaults to `
 rollback script's mere presence is never assumed reliable), creation timestamp, and current
 status. Every status transition is appended to an audit log (`get_change_proposal_audit_log`)
 that never contains credentials or secrets.
+
+**`list_change_proposals` never silently returns an incomplete list.** Its result includes
+`OmittedCount` and `OmittedReasons` alongside `Proposals` — if a proposal couldn't be included
+(a corrupted record, or one temporarily locked by another in-flight operation), that is reported
+explicitly rather than just being absent with no indication anything was skipped. `OmittedCount:
+0` means the listing is complete.
 
 **Approving a proposal:**
 
@@ -261,6 +282,21 @@ move past local testing with the default relative path, since each `.exe` otherw
 relative path against its own folder. The utility shows you the exact script and requires you
 to retype its checksum before recording a decision — approval always refers to the exact script
 content and target environment, never to a proposal id alone.
+
+**Approval utility identity and authorization boundary — read before relying on this.** Running
+`SqlServer.Mcp.Approval` proves a human was directly involved — not an AI, not an MCP tool call,
+not an automated process — because it is a separate executable with no MCP tool anywhere wired
+to reach the interface it uses. **It does not prove, or even check, WHO that human is.** The
+approver/operator identity it records is free-text typed at a console prompt: there is no
+Windows identity check, no Active Directory/SSO integration, and nothing in this project stops
+that text from being wrong, impersonated, or made up by anyone with access to run the
+executable. Process separation (a structural guarantee: AI self-approval is impossible) is not
+the same thing as human authentication or authorization (who specifically is allowed to make
+this decision) — this project implements the former and explicitly does not implement the
+latter. If your organization needs that guarantee, you must supply it yourself (e.g. restrict
+who can log into the machine/account this utility runs under, or wrap it in your own
+authentication layer) — see `docs/SECURITY.md` "Approval utility identity and authorization
+boundary" for the full discussion.
 
 **Configuration** (per-environment `ApprovedChanges`, plus two server-wide settings):
 

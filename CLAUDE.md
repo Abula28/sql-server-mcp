@@ -64,6 +64,20 @@ This file governs any AI agent (Claude Code or otherwise) working **inside this 
     runs a proposal's script**, in this project or in `SqlServer.Mcp.Approval`, without the
     separate, explicit, later decision described in `docs/SECURITY.md` "Future execution
     integration." That document is a design boundary, not a standing authorization to build it.
+14. **Never describe `SqlServer.Mcp.Approval` as authenticating or authorizing an approver's
+    identity — it does not.** It proves only that a human ran a separate executable, not who
+    that human is. `ApproverIdentity`/`operatorIdentity` are self-reported, unauthenticated
+    free text. Do not add wording to README.md/docs/SECURITY.md that overstates this; see
+    "Approval utility identity and authorization boundary" in `docs/SECURITY.md` for the exact
+    claim this project does and does not make.
+15. **`ProposalTransitions` encodes two deliberate, tested invariants — reconcile code and docs
+    together if either ever needs to change, never one without the other:** every non-terminal
+    status (`Draft`, `PendingReview`, `PendingApproval`, `Approved`) can expire, and only
+    `Draft`/`PendingReview`/`PendingApproval` (never `Approved`) can be cancelled. `LoadAsync` in
+    `FileChangeProposalStore` applies expiry unconditionally on every call, not only from
+    `GetAsync`/`ListAsync` — any new read or mutation path must go through `LoadAsync` (directly
+    or via `MutateAsync`), never read the proposal file by some other means, or it will silently
+    reintroduce the "expiry depends on a prior read" bug this project has already fixed once.
 
 ## Permanent Git workflow (applies to every future session)
 

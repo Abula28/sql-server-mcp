@@ -48,3 +48,12 @@ add arbitrary/dynamic SQL execution or automatic deployment without the separate
 decision described in `docs/SECURITY.md` "Future execution integration." Always go through
 `ToolSupport.RunCapabilityGatedAsync`/`CapabilityAuthorizer` — never compare `PermissionPolicy`
 values directly in a tool or service.
+
+`SqlServer.Mcp.Approval` proves a human ran a separate process, never who that human is —
+never describe it as authenticating or authorizing an approver's identity (see
+`docs/SECURITY.md` "Approval utility identity and authorization boundary"). Expiry is applied
+unconditionally inside `FileChangeProposalStore.LoadAsync` on every call, not only from reads —
+any new code path touching a proposal must go through `LoadAsync`/`MutateAsync`, never read
+the file by another means. `ProposalTransitions` encodes two tested invariants: every
+non-terminal status can expire, and only `Draft`/`PendingReview`/`PendingApproval` (never
+`Approved`) can be cancelled — change code and docs together if either ever needs revisiting.

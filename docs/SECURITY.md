@@ -180,8 +180,19 @@ relies entirely on independent human review and an explicit, separate human appr
 
 The lifecycle (`ProposalStatus`, enforced by the fail-closed `ProposalTransitions` allow-list
 in `ChangeProposalModels.cs`) is: `Draft` → `PendingReview` → `PendingApproval` → `Approved` or
-`Rejected` → (`Approved` only) `HandedOff`; any non-terminal status can become `Cancelled`, and
-any non-terminal status ages into `Expired` after `ProposalExpiryHours` without a decision.
+`Rejected` → (`Approved` only) `HandedOff`. `Draft`, `PendingReview`, and `PendingApproval` can
+each become `Cancelled` — but `Approved` cannot: once a human has recorded an approval, the
+proposal can only proceed to `HandedOff` or age into `Expired`, never be withdrawn by its
+author (an MCP-reachable tool call). Every non-terminal status — `Draft`, `PendingReview`,
+`PendingApproval`, and `Approved` — ages into `Expired` after `ProposalExpiryHours` without
+reaching a terminal outcome, enforced identically by every single operation that loads a
+proposal (`FileChangeProposalStore.LoadAsync`), never only by a prior read or listing call —
+see "Cross-process consistency and lost-update prevention" below for exactly how.
+`ProposalTransitions`'s own XML documentation records both of these as deliberate, tested
+invariants — not incidental behavior — specifically because an earlier draft of this table got
+the first one (cancellation) looser than intended and the second one (expiry from `Draft`/
+`PendingReview`) too strict by omission; both are now covered directly by
+`ProposalTransitionsTests`.
 
 The split that makes AI self-approval structurally impossible, not just discouraged by
 convention:
@@ -212,6 +223,49 @@ convention:
   This server has no visibility into the organization's deployment mechanism and makes no claim
   about its outcome.
 
+## Approval utility identity and authorization boundary
+
+The structural guarantee described above — no MCP tool, and therefore no AI conversation, can
+ever reach `IChangeApprovalRecorder` — proves something specific and narrow: *a process other
+than the MCP server, run directly by a human in an interactive terminal, produced this
+decision.* It is important to be precise about what this does and does not additionally prove,
+because it would be easy to overstate it.
+
+**What IS guaranteed:** process separation. Approving, rejecting, or recording a handoff
+requires running `SqlServer.Mcp.Approval` directly — a completely different executable, with no
+stdio MCP transport, no tool registration, and (per `ToolInventoryTests.NoToolTypeClass_DependsOnTheApprovalRecorder`)
+no code path any MCP tool call can reach. An AI agent operating only through the MCP server's
+tool surface cannot produce an `Approved`/`Rejected`/`HandedOff` status under any circumstance.
+
+**What is NOT guaranteed: authentication of who ran it, or authorization that they were allowed
+to.** `ApproverIdentity`/`operatorIdentity` (recorded on `ApprovalRecord`/`ChangeAuditEvent`)
+are free-text strings typed at a console prompt. This project:
+
+- Does **not** check the typed identity against the Windows user account the process is
+  actually running under.
+- Does **not** integrate with Active Directory, SSO, or any other identity provider.
+- Does **not** verify the person typing is who they claim, or that they hold any particular
+  role or permission to approve the specific proposal in front of them.
+- Does **not** prevent the same person (or script, if someone automated keystrokes into this
+  interactive tool — which is itself a misuse this design does not detect) from typing a
+  different name each time.
+
+Concretely: if your threat model includes "an unauthorized person with access to the machine or
+account `SqlServer.Mcp.Approval` runs under could approve something they shouldn't," this
+project's own code does **not** close that gap. The gap must be closed by your organization's
+own, separate controls — who has an account on that machine, what runs that account is
+restricted to, whether the machine itself requires additional authentication, physical access
+control, etc. This is deliberately analogous to every other "the local environment is trusted"
+boundary already documented in this file (credential storage, the local filesystem hosting
+`ChangeProposalsDirectory`) — this project secures the *mechanism* by which a decision is
+recorded (it must come from this specific separate process), not the *identity* of the person
+operating that process.
+
+**Do not read "process separation prevents AI self-approval" as "this system authenticates
+human approvers."** They are different guarantees. This project implements and tests the first.
+It does not implement the second, and nothing in this document, the README, or the source
+should be read as claiming otherwise.
+
 ## Cross-process consistency and lost-update prevention
 
 The MCP server and the separate `SqlServer.Mcp.Approval` utility are independent OS processes
@@ -219,9 +273,9 @@ that can act on the same proposal at nearly the same time (the MCP server prepar
 while a human is mid-review in the approval utility, or vice versa). `FileChangeProposalStore`
 prevents a lost update or a conflicting lifecycle transition structurally, not by convention:
 
-- **Every operation that can mutate a proposal** (`SubmitForReviewAsync`, `CompleteReviewAsync`,
-  `CancelAsync`, `RecordDecisionAsync`, `RecordHandoffAsync`, `ExpireAsync`, and the automatic
-  expiry check inside `GetAsync`/`ListAsync`) acquires a real OS-level exclusive lock
+- **Every operation that touches a proposal** (`GetAsync`, `ListAsync`, `GetAuditLogAsync`,
+  `SubmitForReviewAsync`, `CompleteReviewAsync`, `CancelAsync`, `RecordDecisionAsync`,
+  `RecordHandoffAsync`, `ExpireAsync`) acquires a real OS-level exclusive lock
   (`FileShare.None`) on a sidecar `.lock` file for that one proposal before doing anything else.
   `FileShare.None` is enforced by the operating system across every process on the machine —
   this is genuine cross-process mutual exclusion, not an in-process-only semaphore that a
@@ -266,6 +320,45 @@ prevents a lost update or a conflicting lifecycle transition structurally, not b
   auto-retrying. For a workflow where every mutation is either an occasional MCP tool call or a
   human directly operating a terminal, requiring an explicit retry on genuine contention is an
   acceptable cost for the stronger guarantee that no update is ever silently lost.
+
+## Expiry enforcement consistency
+
+`FileChangeProposalStore.LoadAsync` is the single read path every public method on the store
+ultimately goes through — `GetAsync`, `ListAsync` (per entry), `GetAuditLogAsync`, and (via the
+shared `MutateAsync` helper) every one of `SubmitForReviewAsync`, `CompleteReviewAsync`,
+`CancelAsync`, `RecordDecisionAsync`, `RecordHandoffAsync`, and `ExpireAsync`. `LoadAsync`
+applies automatic expiry unconditionally, as part of the load itself, on every single call —
+not only from `GetAsync`/`ListAsync`.
+
+This closes a real gap an earlier version of this code had: expiry was only applied inside
+`GetAsync`/`ListAsync`, so a proposal that aged out while nobody had happened to read it yet
+could still be submitted for review, approved, rejected, or handed off as though it were still
+active, simply because no prior call had "noticed" it should have expired. Now, calling e.g.
+`SubmitForReviewAsync` directly against a proposal that aged out in `Draft` — with no `GetAsync`
+or `ListAsync` call anywhere beforehand — still correctly applies and persists `Expired` before
+the submit transition is even attempted, which then fails with
+`InvalidProposalTransitionException` exactly as it would if a read had happened first. See
+`FileChangeProposalStoreTests.Expiry_EnforcedDirectly_*` for the direct regression coverage
+(one test per mutating operation, each with zero prior reads).
+
+`ExpireAsync` (the approval utility's manual "expire this now" action) is idempotent against
+this: if `LoadAsync` already applied automatic expiry by the time `ExpireAsync`'s own logic
+runs, it returns the already-expired record as a no-op success rather than attempting (and
+failing) an `Expired` → `Expired` transition, which `ProposalTransitions` would otherwise
+reject as illegal (`Expired` is terminal).
+
+## Listing observability — omissions are reported, never silent
+
+`ListAsync` returns a `ProposalListResult`, not a bare list. Two situations omit a proposal
+from the successfully-loaded `Proposals` collection — a corrupted record (see "Script integrity
+verification" below) and a proposal momentarily locked by a concurrent operation (see
+"Cross-process consistency" above) — and both are reported explicitly via `OmittedCount`/
+`OmittedReasons`, a list of sanitized, per-proposal reason strings (the proposal's id and a
+fixed, generic phrase — never a raw exception message, a file path, or script content).
+`OmittedCount: 0` means the listing is complete; a non-zero value means a caller (the MCP tool
+response, or the approval utility's console output) can see and report that the listing was
+incomplete, rather than only being able to infer it indirectly (or not at all) from a shorter
+list than expected.
 
 ## Script integrity verification — what it does and does not defend against
 

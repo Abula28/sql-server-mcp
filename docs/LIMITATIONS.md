@@ -154,14 +154,30 @@ convenience that skips human review:
   enforce automatically; a misconfigured path produces a silently empty-seeming proposal list,
   not an error, because from that process's point of view the directory genuinely has nothing
   in it yet.
-- **Expiry is computed on read, not by a background job.** A proposal that should have expired
-  will not visibly change status until the next time it is read (`get_change_proposal`,
-  `list_change_proposals`, or an approval-utility action) — there is no scheduled process in
-  this project that proactively expires proposals in the background.
+- **Expiry is computed on access (any access), not by a background job.** A proposal that
+  should have expired will not visibly change status until the next time ANY operation touches
+  it — not only `get_change_proposal`/`list_change_proposals`, but also
+  `submit_change_proposal_for_review`, `complete_change_proposal_review`,
+  `cancel_change_proposal`, `get_change_proposal_audit_log`, and the approval utility's
+  approve/reject/handoff actions, all of which apply it identically and fresh on every call
+  (see `docs/SECURITY.md` "Expiry enforcement consistency"). There is still no scheduled
+  process in this project that proactively expires proposals in the background while nothing
+  touches them at all — a proposal that nobody ever queries, submits, reviews, cancels, or
+  decides on will sit un-expired on disk indefinitely, with a stale `CreatedAtUtc` the only
+  evidence it should have expired, until something finally does touch it.
 - **No cross-environment or cross-database portability check.** Nothing validates that
   `DatabaseName` on a proposal actually matches the environment's configured `DatabaseName` in
   `appsettings.json` — the proposal's `DatabaseName` is free-text supplied by whoever calls
   `create_change_proposal`, for human-readable identification only.
+- **Approver/operator identity is self-reported, not authenticated.** `SqlServer.Mcp.Approval`
+  records whatever free text is typed at its identity prompt with no Windows identity check, no
+  SSO/Active Directory integration, and no verification that the person typing is who they
+  claim or is authorized to decide on this specific proposal. The structural guarantee this
+  project provides is narrower than it might sound: it proves a *process other than the MCP
+  server* produced the decision (so an AI conversation cannot self-approve), not *who* ran that
+  process. See `docs/SECURITY.md` "Approval utility identity and authorization boundary" — an
+  organization needing authenticated approver identity must supply that control itself (e.g.
+  restricting who can run the utility at all); this project does not implement it.
 - **Cross-process consistency is now enforced with a real OS-level file lock, not just an
   in-process semaphore** — see `docs/SECURITY.md` "Cross-process consistency and lost-update
   prevention" for the full design. The residual limitation is availability, not correctness: if
@@ -185,3 +201,11 @@ convenience that skips human review:
   part of this deployment, exactly like `appsettings.json`/`appsettings.Local.json` and the
   Windows Credential Manager store — this check exists to catch mistakes, not to extend that
   trust boundary to a hostile local actor.
+- **`list_change_proposals` reports, rather than hides, an incomplete listing.** A corrupted or
+  momentarily contended proposal is excluded from the returned `Proposals` collection but
+  explicitly counted and explained in `OmittedCount`/`OmittedReasons` — see `docs/SECURITY.md`
+  "Listing observability." The residual limitation is that `OmittedReasons` is deliberately
+  coarse (a proposal id and a fixed, generic phrase) rather than the full exception detail — by
+  design, to stay safe to return directly to an MCP caller, but it means a human investigating
+  WHY a specific proposal was omitted still needs to query that one proposal directly
+  (`get_change_proposal`) to get the full, typed exception.
