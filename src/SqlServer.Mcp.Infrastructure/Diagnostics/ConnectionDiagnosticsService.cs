@@ -62,13 +62,25 @@ public sealed class ConnectionDiagnosticsService(
         var permissionResult = await permissionValidator.ValidateAsync(environment, cancellationToken).ConfigureAwait(false);
         var warnings = new List<string>(TlsSecurityWarnings.For(profile.Encrypt, profile.TrustServerCertificate));
         var outcome = PermissionPolicyDecision.Evaluate(profile.PermissionPolicy, permissionResult);
+        var grantedCapabilities = CapabilityAuthorizer.GrantedCapabilities(profile.PermissionPolicy, outcome);
 
-        if (profile.PermissionPolicy == PermissionPolicy.MetadataOnly && !outcome.NoElevatedPermissionsDetected && !permissionResult.InspectionFailed)
+        if ((profile.PermissionPolicy == PermissionPolicy.MetadataOnly || profile.PermissionPolicy == PermissionPolicy.ApprovedChanges)
+            && !outcome.NoElevatedPermissionsDetected && !permissionResult.InspectionFailed)
         {
             // Never suppressed, never folded quietly into the generic TLS warning list without
-            // this exact, explicit sentence — see CLAUDE.md requirement that a MetadataOnly
-            // connection using an elevated principal must not misrepresent itself as read-only.
-            warnings.Add("MetadataOnly policy is active. The database principal has elevated permissions. This MCP server restricts its own operations to predefined metadata queries, but the underlying database account is not read-only.");
+            // this exact, explicit sentence — see CLAUDE.md requirement that neither policy's
+            // connection using an elevated principal may misrepresent itself as read-only.
+            var policyName = profile.PermissionPolicy == PermissionPolicy.MetadataOnly ? "MetadataOnly" : "ApprovedChanges";
+            warnings.Add($"{policyName} policy is active. The database principal has elevated permissions. This MCP server restricts its own operations to predefined metadata queries{(profile.PermissionPolicy == PermissionPolicy.ApprovedChanges ? " and change-preparation (never execution)" : string.Empty)}, but the underlying database account is not read-only.");
+        }
+
+        if (profile.PermissionPolicy == PermissionPolicy.ApprovedChanges && outcome.AccessPermitted)
+        {
+            // Always present under ApprovedChanges, independent of elevation — this server does
+            // not yet implement any tool that exercises Capability.ChangePreparation, so the
+            // policy granting it must never be misread as "change preparation is available to
+            // use right now."
+            warnings.Add("ApprovedChanges policy is active. Change preparation is permitted by this policy, but no change-preparation tools are implemented in this version of the server — all database access remains metadata-inspection only, identical in executable surface to Strict/MetadataOnly.");
         }
 
         if (!outcome.AccessPermitted)
@@ -103,7 +115,9 @@ public sealed class ConnectionDiagnosticsService(
                 PermissionInspectionSucceeded: !permissionResult.InspectionFailed,
                 NoElevatedPermissionsDetected: outcome.NoElevatedPermissionsDetected,
                 MetadataAccessPermitted: outcome.AccessPermitted,
-                PermissionFindings: permissionResult.Findings);
+                PermissionFindings: permissionResult.Findings,
+                AvailableCapabilities: grantedCapabilities.Select(c => c.ToString()).OrderBy(x => x).ToList(),
+                ChangePreparationPermitted: grantedCapabilities.Contains(Capability.ChangePreparation));
         }
 
         return new ConnectionDiagnosticResult(
@@ -135,7 +149,9 @@ public sealed class ConnectionDiagnosticsService(
             PermissionInspectionSucceeded: !permissionResult.InspectionFailed,
             NoElevatedPermissionsDetected: outcome.NoElevatedPermissionsDetected,
             MetadataAccessPermitted: outcome.AccessPermitted,
-            PermissionFindings: permissionResult.Findings);
+            PermissionFindings: permissionResult.Findings,
+            AvailableCapabilities: grantedCapabilities.Select(c => c.ToString()).OrderBy(x => x).ToList(),
+            ChangePreparationPermitted: grantedCapabilities.Contains(Capability.ChangePreparation));
     }
 
     private static ConnectionDiagnosticResult Failure(ConnectionDiagnosticCode code, ConnectionStage? failedStage, ConnectionFailureSignal? signal, EnvironmentProfile? profile)

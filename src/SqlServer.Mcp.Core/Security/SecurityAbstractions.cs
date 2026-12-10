@@ -76,7 +76,7 @@ public sealed record EnvironmentProfile(
 /// raw string, to avoid echoing arbitrary configuration content back into logs or exceptions.
 /// </summary>
 public sealed class InvalidPermissionPolicyConfigurationException(string environmentName)
-    : Exception($"Environment '{environmentName}' has an invalid or unrecognized PermissionPolicy configured. Valid values: Strict, MetadataOnly.");
+    : Exception($"Environment '{environmentName}' has an invalid or unrecognized PermissionPolicy configured. Valid values: Strict, MetadataOnly, ApprovedChanges.");
 
 /// <summary>
 /// Validates that the configured database principal has only the narrow, read-only
@@ -127,6 +127,88 @@ public enum PermissionPolicy
     /// out-of-band fact about the underlying principal is reported versus enforced.
     /// </summary>
     MetadataOnly = 1,
+
+    /// <summary>
+    /// Explicitly configured per environment by an administrator. Identical access-outcome
+    /// semantics to <see cref="MetadataOnly"/> (a successfully completed inspection always
+    /// permits access, with any elevated findings downgraded to a loud warning; a failed
+    /// inspection still blocks access, identically to <see cref="Strict"/>), but additionally
+    /// grants <see cref="Capability.ChangePreparation"/> through <see cref="CapabilityAuthorizer"/>
+    /// — see that type for exactly what this does and does not allow. As of this phase, no MCP
+    /// tool exists that exercises <see cref="Capability.ChangePreparation"/>; granting it here
+    /// only prepares the authorization architecture for a future phase, it does not by itself
+    /// add any new executable capability to the server today.
+    /// </summary>
+    ApprovedChanges = 2,
+}
+
+/// <summary>
+/// A named class of operation this server's tools can perform, used by
+/// <see cref="CapabilityAuthorizer"/> to decide what a given <see cref="PermissionPolicy"/>
+/// permits. Adding a capability here does not, by itself, create any tool that exercises it —
+/// it only makes the capability a concept the authorization layer can grant or withhold. See
+/// `CLAUDE.md` for the project rule that no capability may ever imply unrestricted SQL
+/// execution or automatic database mutation.
+/// </summary>
+public enum Capability
+{
+    /// <summary>
+    /// Read-only inspection of database metadata and object definitions through this server's
+    /// fixed, parameterized queries. Every policy grants this when access is otherwise
+    /// permitted — it is the server's original and still-primary capability.
+    /// </summary>
+    MetadataInspection,
+
+    /// <summary>
+    /// Preparing (never executing) a proposed SQL change, plus its verification and rollback
+    /// scripts, for independent human review and handoff to a separately authorized deployment
+    /// mechanism. Only <see cref="PermissionPolicy.ApprovedChanges"/> grants this. No tool in
+    /// this version of the server implements it yet — granting it here is purely an
+    /// authorization-architecture decision for a future phase; see
+    /// <see cref="CapabilityAuthorizer"/>.
+    /// </summary>
+    ChangePreparation,
+}
+
+/// <summary>
+/// The single centralized place that decides which <see cref="Capability"/> values a given
+/// <see cref="PermissionPolicy"/> grants, given the outcome of this call's permission
+/// inspection. This exists so individual tools and services never need to compare
+/// <see cref="PermissionPolicy"/> values directly — they ask this type "is X granted?" instead,
+/// which keeps policy-to-capability mapping in one reviewable place as more capabilities are
+/// added in later phases.
+///
+/// Fail-closed by construction: if <see cref="PermissionPolicyOutcome.AccessPermitted"/> is
+/// false (inspection failed, or the policy's own rules rejected access), NO capability is
+/// granted — not even <see cref="Capability.MetadataInspection"/> — because there is nothing to
+/// authorize an operation against. A policy value outside the defined enum also grants nothing,
+/// defensively, even though <see cref="PermissionPolicyDecision.Evaluate"/> already forces such
+/// a value's <c>AccessPermitted</c> to false.
+/// </summary>
+public static class CapabilityAuthorizer
+{
+    private static readonly IReadOnlySet<Capability> None = new HashSet<Capability>();
+    private static readonly IReadOnlySet<Capability> MetadataOnlyCapabilities = new HashSet<Capability> { Capability.MetadataInspection };
+    private static readonly IReadOnlySet<Capability> ApprovedChangesCapabilities = new HashSet<Capability> { Capability.MetadataInspection, Capability.ChangePreparation };
+
+    public static IReadOnlySet<Capability> GrantedCapabilities(PermissionPolicy policy, PermissionPolicyOutcome outcome)
+    {
+        if (!outcome.AccessPermitted)
+        {
+            return None;
+        }
+
+        return policy switch
+        {
+            PermissionPolicy.Strict => MetadataOnlyCapabilities,
+            PermissionPolicy.MetadataOnly => MetadataOnlyCapabilities,
+            PermissionPolicy.ApprovedChanges => ApprovedChangesCapabilities,
+            _ => None,
+        };
+    }
+
+    public static bool IsGranted(PermissionPolicy policy, PermissionPolicyOutcome outcome, Capability capability)
+        => GrantedCapabilities(policy, outcome).Contains(capability);
 }
 
 /// <summary>
@@ -152,6 +234,9 @@ public static class PermissionPolicyParser
                 return true;
             case "METADATAONLY":
                 policy = PermissionPolicy.MetadataOnly;
+                return true;
+            case "APPROVEDCHANGES":
+                policy = PermissionPolicy.ApprovedChanges;
                 return true;
             default:
                 return false;
@@ -181,10 +266,17 @@ public static class PermissionPolicyDecision
         return policy switch
         {
             PermissionPolicy.Strict => new PermissionPolicyOutcome(noElevatedPermissionsDetected, noElevatedPermissionsDetected),
+            // MetadataOnly and ApprovedChanges share identical access-outcome semantics: a
+            // successfully completed inspection always permits access, with any elevated
+            // findings downgraded to a warning (see NoElevatedPermissionsDetected). They differ
+            // only in which Capability values CapabilityAuthorizer grants on top of this
+            // outcome — never in whether the inspection itself permits access.
             PermissionPolicy.MetadataOnly => new PermissionPolicyOutcome(AccessPermitted: true, noElevatedPermissionsDetected),
+            PermissionPolicy.ApprovedChanges => new PermissionPolicyOutcome(AccessPermitted: true, noElevatedPermissionsDetected),
             // Any value outside the defined enum (e.g. an undefined numeric cast that bypassed
             // PermissionPolicyParser entirely) is treated as an unrecognized policy and rejected
-            // — never treated as equivalent to Strict or, worse, MetadataOnly by accident.
+            // — never treated as equivalent to Strict or, worse, MetadataOnly/ApprovedChanges by
+            // accident.
             _ => new PermissionPolicyOutcome(AccessPermitted: false, noElevatedPermissionsDetected),
         };
     }
