@@ -86,4 +86,26 @@ public sealed class ServerRootOptions
     public int MaxConcurrentRequests { get; set; } = 4;
 
     public int MaxDefinitionLength { get; set; } = 200_000;
+
+    /// <summary>
+    /// Local directory (relative paths resolve against the server's content root) where change
+    /// proposals and their audit trail are persisted as JSON — never inside the target
+    /// database, and never containing credentials. Shared, by configuration, between this MCP
+    /// server (which can only create/read/cancel proposals — see
+    /// <see cref="SqlServer.Mcp.Core.ChangeManagement.IChangeProposalAuthoring"/>) and the
+    /// separate, human-operated <c>SqlServer.Mcp.Approval</c> utility (the only process that can
+    /// record an approval/rejection decision — see
+    /// <see cref="SqlServer.Mcp.Core.ChangeManagement.IChangeApprovalRecorder"/>). Defaults to a
+    /// folder next to the server executable so a fresh install works without any extra
+    /// configuration.
+    /// </summary>
+    public string ChangeProposalsDirectory { get; set; } = "change-proposals";
+
+    /// <summary>
+    /// How long a proposal may sit in <see cref="SqlServer.Mcp.Core.ChangeManagement.ProposalStatus.PendingApproval"/>
+    /// (or an earlier non-terminal status) before it is eligible to be reported/transitioned as
+    /// <see cref="SqlServer.Mcp.Core.ChangeManagement.ProposalStatus.Expired"/>. Expiry is
+    /// computed on read, never by a background job.
+    /// </summary>
+    public int ProposalExpiryHours { get; set; } = 168; // 7 days
 }

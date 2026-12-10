@@ -212,6 +212,24 @@ public static class CapabilityAuthorizer
 }
 
 /// <summary>
+/// Raised by <see cref="IPermissionGate.EnsureCapabilityAsync"/> when the capability required
+/// for an operation is not granted under the environment's configured <see cref="PermissionPolicy"/>
+/// for the current call's permission-inspection outcome — see <see cref="CapabilityAuthorizer"/>.
+/// Distinct from <see cref="PermissionValidationFailedException"/>, which means the underlying
+/// permission inspection itself failed or found access should be blocked; this exception means
+/// inspection succeeded and access is otherwise fine, but the specific capability the operation
+/// requires is not one this policy grants (e.g. <see cref="Capability.ChangePreparation"/> under
+/// <see cref="PermissionPolicy.Strict"/> or <see cref="PermissionPolicy.MetadataOnly"/>).
+/// </summary>
+public sealed class CapabilityNotPermittedException(SqlEnvironment environment, PermissionPolicy policy, Capability capability)
+    : Exception($"Capability '{capability}' is not permitted for environment '{environment}' under policy '{policy}'.")
+{
+    public SqlEnvironment Environment { get; } = environment;
+    public PermissionPolicy Policy { get; } = policy;
+    public Capability Capability { get; } = capability;
+}
+
+/// <summary>
 /// Parses an administrator-configured policy string against the strict allowlist. Unknown or
 /// malformed values (typos, blank, anything other than exactly "Strict" or "MetadataOnly") are
 /// rejected, never coerced or defaulted — callers must treat a parse failure as a configuration

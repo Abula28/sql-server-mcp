@@ -80,7 +80,7 @@ public sealed class ConnectionDiagnosticsService(
             // not yet implement any tool that exercises Capability.ChangePreparation, so the
             // policy granting it must never be misread as "change preparation is available to
             // use right now."
-            warnings.Add("ApprovedChanges policy is active. Change preparation is permitted by this policy, but no change-preparation tools are implemented in this version of the server — all database access remains metadata-inspection only, identical in executable surface to Strict/MetadataOnly.");
+            warnings.Add("ApprovedChanges policy is active. Change-proposal preparation tools (create/review/cancel a proposed SQL script) are enabled for this environment, but NO tool anywhere in this server can execute SQL, approve a proposal, or deploy it — those require a human running the separate SqlServer.Mcp.Approval utility and this organization's own authorized deployment mechanism.");
         }
 
         if (!outcome.AccessPermitted)
