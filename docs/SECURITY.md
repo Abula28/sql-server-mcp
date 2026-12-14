@@ -575,11 +575,14 @@ type — the same `SqlCommand.ExecuteReaderAsync`/`IDataReader` code path handle
 ## Results and resource limits
 
 Every batch's outcome is captured as a `BatchExecutionResult`: rows affected (from
-`SqlDataReader.RecordsAffected`, generic across statement types), the first result set's column
-names and a bounded sample of its rows (stringified, length-capped per cell), a truncation
+`SqlDataReader.RecordsAffected`, generic across statement types), up to `MaxExecutionResultSets`
+result sets' column names and a bounded sample of their rows (stringified, length-capped per
+cell via `MaxExecutionCellLength`, each set capped at `MaxExecutionResultRows`), a truncation
 flag, and duration. Limits are configured server-wide in `SqlServer.Mcp.Execution`'s own
-`appsettings.json`: `MaxExecutionResultSets`, `MaxExecutionResultRows`, `MaxExecutionCellLength`.
-Exceeding any of them sets `ResultDataTruncated: true` on the affected batch rather than
+`appsettings.json`. A batch producing more result sets than `MaxExecutionResultSets` still
+reports the true total in `ResultSetCount` and still fully consumes every set (so later batches
+and `RowsAffected` remain accurate) — only the EXCESS sets' row data goes uncaptured. Exceeding
+any of the three limits sets `ResultDataTruncated: true` on the affected batch rather than
 silently dropping data with no indication it was capped — consistent with this project's
 existing "report incompleteness, never hide it" pattern (see "Listing observability" above).
 

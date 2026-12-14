@@ -236,7 +236,7 @@ public sealed class ExecutionLifecycleTests : IDisposable
     }
 
     private static BatchExecutionResult SampleBatch(int index, bool succeeded = true, int? rowsAffected = 1)
-        => new(index, rowsAffected, ResultSetCount: 0, ColumnNames: [], SampleRows: [], ResultDataTruncated: false, Duration: TimeSpan.FromMilliseconds(5), Succeeded: succeeded);
+        => new(index, rowsAffected, ResultSetCount: 0, ResultSets: [], ResultDataTruncated: false, Duration: TimeSpan.FromMilliseconds(5), Succeeded: succeeded);
 
     [Fact]
     public async Task RecordExecutionOutcomeAsync_Succeeded_TransitionsToSucceeded_StoresBatchResults()

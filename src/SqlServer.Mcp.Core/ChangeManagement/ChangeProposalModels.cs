@@ -353,14 +353,29 @@ public sealed record ChangeAuditEvent(
     string Detail);
 
 /// <summary>
+/// A bounded sample of one result set within a batch: its column names and up to
+/// <c>MaxExecutionResultRows</c> rows, every cell stringified and length-capped at
+/// <c>MaxExecutionCellLength</c>. <see cref="Truncated"/> is set when this particular result set
+/// produced more rows than were captured — distinct from <see cref="BatchExecutionResult.ResultDataTruncated"/>,
+/// which also covers the case where the BATCH produced more result sets than
+/// <c>MaxExecutionResultSets</c> allowed capturing at all.
+/// </summary>
+public sealed record ResultSetSample(
+    IReadOnlyList<string> ColumnNames,
+    IReadOnlyList<IReadOnlyList<string?>> SampleRows,
+    bool Truncated);
+
+/// <summary>
 /// Outcome of attempting to run one SQL batch (one segment of the approved script, as split by
 /// a <c>GO</c> batch separator — see `docs/SECURITY.md` "SQL execution semantics"). Captures
 /// exactly what <c>SqlCommand.ExecuteReaderAsync</c> + <c>IDataReader</c> naturally expose,
 /// generically, regardless of whether the batch was a SELECT, an INSERT/UPDATE/DELETE, a DDL
 /// statement, or a procedure call — this project does not special-case execution per
-/// statement type. <see cref="ColumnNames"/>/<see cref="SampleRows"/> capture only the FIRST
-/// result set this batch produced (if any), bounded by configured limits — every cell is
-/// stringified and length-capped. This may contain real database content; see
+/// statement type. <see cref="ResultSets"/> captures up to <c>MaxExecutionResultSets</c> result
+/// sets this batch produced (if any), each individually bounded by configured row/cell limits —
+/// a batch producing MORE result sets than that limit still reports the true
+/// <see cref="ResultSetCount"/>, with <see cref="ResultDataTruncated"/> set to flag that not
+/// every set's data was captured. This may contain real database content; see
 /// `docs/SECURITY.md` "Results and resource limits" for the sensitivity caveat this carries,
 /// identical in spirit to the one already documented for returned object definitions.
 /// </summary>
@@ -368,8 +383,7 @@ public sealed record BatchExecutionResult(
     int BatchIndex,
     int? RowsAffected,
     int ResultSetCount,
-    IReadOnlyList<string> ColumnNames,
-    IReadOnlyList<IReadOnlyList<string?>> SampleRows,
+    IReadOnlyList<ResultSetSample> ResultSets,
     bool ResultDataTruncated,
     TimeSpan Duration,
     bool Succeeded);

@@ -220,7 +220,14 @@ static void PrintProposal(ScriptProposal proposal, IReadOnlyList<ChangeAuditEven
 
         foreach (var batch in execution.BatchResults)
         {
-            Console.WriteLine($"  Batch {batch.BatchIndex}: succeeded={batch.Succeeded}, rowsAffected={batch.RowsAffected?.ToString() ?? "n/a"}, resultSets={batch.ResultSetCount}, sampledRows={batch.SampleRows.Count}, truncated={batch.ResultDataTruncated}, duration={batch.Duration}");
+            var capturedSets = batch.ResultSets.Count;
+            var sampledRows = batch.ResultSets.Sum(s => s.SampleRows.Count);
+            Console.WriteLine($"  Batch {batch.BatchIndex}: succeeded={batch.Succeeded}, rowsAffected={batch.RowsAffected?.ToString() ?? "n/a"}, resultSets={batch.ResultSetCount} ({capturedSets} captured), sampledRows={sampledRows}, truncated={batch.ResultDataTruncated}, duration={batch.Duration}");
+            for (var i = 0; i < batch.ResultSets.Count; i++)
+            {
+                var set = batch.ResultSets[i];
+                Console.WriteLine($"    Result set {i}: columns=[{string.Join(", ", set.ColumnNames)}], rows={set.SampleRows.Count}, truncated={set.Truncated}");
+            }
         }
 
         Console.WriteLine();

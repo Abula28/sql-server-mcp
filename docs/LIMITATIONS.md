@@ -245,10 +245,12 @@ convenience that skips human review:
   cell, which may occasionally cut a value at an unhelpful boundary (e.g. mid-multi-byte
   character in the rendered string). `ResultDataTruncated` on the affected batch always reports
   when this happened; it is never silent.
-- **Only the first result set per batch is sampled with actual row data.** Subsequent result
-  sets within the same batch are still fully consumed (so later batches and the final
-  `RowsAffected` count remain accurate) but their row contents are not captured — only
-  `ResultSetCount` reflects that they existed.
+- **Up to `MaxExecutionResultSets` result sets per batch are sampled with actual row data.**
+  Any result sets beyond that configured limit (default 5) are still fully consumed (so later
+  batches and the final `RowsAffected` count remain accurate) but their row contents are not
+  captured — `BatchExecutionResult.ResultSetCount` always reports the true total, while
+  `ResultSets.Count` reports how many were actually captured, and `ResultDataTruncated` is set
+  whenever the two differ (or any captured set's own row count exceeded `MaxExecutionResultRows`).
 - **Database target validation is application-level only.** `SqlServer.Mcp.Execution` checks,
   before claiming anything, that a proposal's declared `DatabaseName` string matches the
   environment's configured `DatabaseName`; after opening the connection it additionally runs
