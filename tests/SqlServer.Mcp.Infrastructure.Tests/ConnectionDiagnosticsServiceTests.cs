@@ -296,7 +296,7 @@ public class ConnectionDiagnosticsServiceTests
         Assert.Contains("MetadataInspection", result.AvailableCapabilities!);
         Assert.Contains("ChangePreparation", result.AvailableCapabilities!);
         // Granting the capability by policy must still never claim it is implemented/usable.
-        Assert.Contains(result.SecurityWarnings, w => w.Contains("ApprovedChanges policy is active") && w.Contains("no change-preparation tools are implemented"));
+        Assert.Contains(result.SecurityWarnings, w => w.Contains("ApprovedChanges policy is active") && w.Contains("NO tool anywhere in this server can execute SQL"));
     }
 
     [Fact]

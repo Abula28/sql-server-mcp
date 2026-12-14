@@ -118,18 +118,94 @@ access exists that the current role/permission checks don't cover, neither `Meta
 would have missed. The real safety boundary for both non-default policies is architectural
 (this server only ever issues its own fixed metadata queries), not the permission inspection.
 
-## Capability model (`CapabilityAuthorizer`) — authorization, not a feature
+## Capability model (`CapabilityAuthorizer`) — authorization, not an execution guarantee
 
-`ApprovedChanges` grants the `ChangePreparation` capability through `CapabilityAuthorizer`, but
-as of this phase **no MCP tool exists that reads, checks, or acts on that grant.** It is pure
-authorization-architecture groundwork for a future change-management phase. Concretely:
+`ApprovedChanges` grants the `ChangePreparation` capability through `CapabilityAuthorizer`, and
+as of this phase that capability IS exercised by `ChangeProposalTools` (create/get/list/submit
+for review/complete review/cancel a change proposal, plus reading its audit log). Granting this
+capability is still only an authorization decision, never an execution guarantee or a
+convenience that skips human review:
 
-- Configuring `ApprovedChanges` today changes `check_connection`'s reported
-  `AvailableCapabilities`/`ChangePreparationPermitted` fields and adds an explicit security
-  warning — it changes nothing else observable about the server's behavior. The set of callable
-  MCP tools (verified by `ToolInventoryTests`) is identical across all three policies.
-- A future phase that adds change-preparation tools must still independently enforce the
-  existing restrictions (no arbitrary SQL execution, no automatic database mutation, mandatory
-  human approval before any handoff to a deployment mechanism) — `CapabilityAuthorizer` granting
-  `ChangePreparation` is a necessary precondition for such a tool to act, never a substitute for
-  those restrictions.
+- The set of MCP tools callable under `ApprovedChanges` is strictly larger than under
+  `Strict`/`MetadataOnly` (the seven `*_change_proposal*` tools), but none of them — under any
+  policy — can execute SQL, approve, reject, or deploy anything. `ToolInventoryTests` asserts
+  this both by exact tool-name enumeration and by forbidden-fragment matching
+  (`approve`, `reject`, `deploy`, `handoff`, `execute`).
+- A failed permission inspection, or `Strict`/`MetadataOnly`, blocks every change-proposal tool
+  identically to how it blocks metadata tools — `ChangePreparation` is never granted as a
+  side-effect of some other check succeeding; it is checked explicitly via
+  `IPermissionGate.EnsureCapabilityAsync` on every call.
+- The approval/rejection/handoff decision is architecturally unreachable from any MCP tool — see
+  `docs/SECURITY.md` "Approval workflow and the approver-impersonation boundary." This is a
+  structural property (a separate interface, never registered in the MCP host's DI container,
+  consumed only by a separate executable), not a convention that a future tool could
+  accidentally violate without failing `NoToolTypeClass_DependsOnTheApprovalRecorder`.
+
+## Change-proposal lifecycle and persistence
+
+- **Local file storage, not a database table.** `FileChangeProposalStore` persists proposals
+  and their audit trail as JSON under a configured directory. This is a local developer
+  workflow tool, not a distributed database — it is designed for the concurrency pattern this
+  project actually has (the MCP server and one human running the separate approval utility),
+  not for a large number of simultaneous writers.
+- **The MCP server and the `SqlServer.Mcp.Approval` utility are separate processes** that must
+  be configured with the *same* `ChangeProposalsDirectory` to see each other's proposals — this
+  is an operational requirement (see README.md), not something this server can verify or
+  enforce automatically; a misconfigured path produces a silently empty-seeming proposal list,
+  not an error, because from that process's point of view the directory genuinely has nothing
+  in it yet.
+- **Expiry is computed on access (any access), not by a background job.** A proposal that
+  should have expired will not visibly change status until the next time ANY operation touches
+  it — not only `get_change_proposal`/`list_change_proposals`, but also
+  `submit_change_proposal_for_review`, `complete_change_proposal_review`,
+  `cancel_change_proposal`, `get_change_proposal_audit_log`, and the approval utility's
+  approve/reject/handoff actions, all of which apply it identically and fresh on every call
+  (see `docs/SECURITY.md` "Expiry enforcement consistency"). There is still no scheduled
+  process in this project that proactively expires proposals in the background while nothing
+  touches them at all — a proposal that nobody ever queries, submits, reviews, cancels, or
+  decides on will sit un-expired on disk indefinitely, with a stale `CreatedAtUtc` the only
+  evidence it should have expired, until something finally does touch it.
+- **No cross-environment or cross-database portability check.** Nothing validates that
+  `DatabaseName` on a proposal actually matches the environment's configured `DatabaseName` in
+  `appsettings.json` — the proposal's `DatabaseName` is free-text supplied by whoever calls
+  `create_change_proposal`, for human-readable identification only.
+- **Approver/operator identity is self-reported, not authenticated.** `SqlServer.Mcp.Approval`
+  records whatever free text is typed at its identity prompt with no Windows identity check, no
+  SSO/Active Directory integration, and no verification that the person typing is who they
+  claim or is authorized to decide on this specific proposal. The structural guarantee this
+  project provides is narrower than it might sound: it proves a *process other than the MCP
+  server* produced the decision (so an AI conversation cannot self-approve), not *who* ran that
+  process. See `docs/SECURITY.md` "Approval utility identity and authorization boundary" — an
+  organization needing authenticated approver identity must supply that control itself (e.g.
+  restricting who can run the utility at all); this project does not implement it.
+- **Cross-process consistency is now enforced with a real OS-level file lock, not just an
+  in-process semaphore** — see `docs/SECURITY.md` "Cross-process consistency and lost-update
+  prevention" for the full design. The residual limitation is availability, not correctness: if
+  the MCP server and the approval utility contend for the same proposal at the same instant,
+  the second caller waits (bounded by a timeout, default 10 seconds) and then either proceeds
+  against the first caller's already-applied change or — if the wait times out — fails loudly
+  with `ProposalStorageConflictException` having read and written nothing. Given this is a
+  low-frequency, human-paced workflow, occasionally having to retry a call that lost a lock race
+  is an acceptable cost for the correctness guarantee it buys; it is not a defect to fix by
+  retrying automatically inside the store itself, since an automatic retry could plausibly
+  re-apply an action the caller no longer wants given the now-different state.
+- **The stored checksum is re-verified against the stored script on every single load** — not
+  trusted on its own — and a mismatch is rejected outright via `ProposalIntegrityException`
+  rather than returned, repaired, or acted upon; see `docs/SECURITY.md` "Script integrity
+  verification" for exactly what this does and does not defend against. The residual limitation
+  is specifically that this detects *accidental* corruption (a truncated write, a manual edit
+  that forgot to update the checksum, a bit flip), never a capable attacker: SHA-256 alone is an
+  unkeyed hash, not a MAC or a signature, so anyone with write access to the local filesystem
+  could recompute and overwrite the checksum to match tampered content, producing a record that
+  passes this check. The local filesystem hosting `ChangeProposalsDirectory` remains a trusted
+  part of this deployment, exactly like `appsettings.json`/`appsettings.Local.json` and the
+  Windows Credential Manager store — this check exists to catch mistakes, not to extend that
+  trust boundary to a hostile local actor.
+- **`list_change_proposals` reports, rather than hides, an incomplete listing.** A corrupted or
+  momentarily contended proposal is excluded from the returned `Proposals` collection but
+  explicitly counted and explained in `OmittedCount`/`OmittedReasons` — see `docs/SECURITY.md`
+  "Listing observability." The residual limitation is that `OmittedReasons` is deliberately
+  coarse (a proposal id and a fixed, generic phrase) rather than the full exception detail — by
+  design, to stay safe to return directly to an MCP caller, but it means a human investigating
+  WHY a specific proposal was omitted still needs to query that one proposal directly
+  (`get_change_proposal`) to get the full, typed exception.

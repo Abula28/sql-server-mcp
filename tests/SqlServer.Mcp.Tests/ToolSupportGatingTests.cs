@@ -151,4 +151,107 @@ public class ToolSupportGatingTests
         // (MetadataOnly) would have permitted the identical elevated finding.
         Assert.False(actionRan);
     }
+
+    [Fact]
+    public async Task RunCapabilityGatedAsync_CapabilityGranted_RunsAction()
+    {
+        var gate = new Mock<IPermissionGate>();
+        gate.Setup(g => g.EnsureCapabilityAsync(SqlEnvironment.Dev, Capability.ChangePreparation, It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        var actionRan = false;
+
+        var result = await ToolSupport.RunCapabilityGatedAsync(
+            NewThrottle(), new ErrorSanitizer(), gate.Object, SqlEnvironment.Dev, Capability.ChangePreparation,
+            () => { actionRan = true; return Task.FromResult(42); },
+            CancellationToken.None);
+
+        gate.Verify(g => g.EnsureCapabilityAsync(SqlEnvironment.Dev, Capability.ChangePreparation, It.IsAny<CancellationToken>()), Times.Once);
+        Assert.True(actionRan);
+        Assert.Equal(42, result);
+    }
+
+    [Fact]
+    public async Task RunCapabilityGatedAsync_CapabilityNotPermitted_ActionNeverRuns()
+    {
+        var gate = new Mock<IPermissionGate>();
+        gate.Setup(g => g.EnsureCapabilityAsync(SqlEnvironment.Dev, Capability.ChangePreparation, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new CapabilityNotPermittedException(SqlEnvironment.Dev, PermissionPolicy.Strict, Capability.ChangePreparation));
+        var actionRan = false;
+
+        await Assert.ThrowsAsync<McpException>(() => ToolSupport.RunCapabilityGatedAsync(
+            NewThrottle(), new ErrorSanitizer(), gate.Object, SqlEnvironment.Dev, Capability.ChangePreparation,
+            () => { actionRan = true; return Task.FromResult(1); },
+            CancellationToken.None));
+
+        Assert.False(actionRan);
+    }
+
+    [Fact]
+    public async Task RunCapabilityGatedAsync_PermissionValidationFailure_ActionNeverRuns()
+    {
+        // A failed inspection must still block capability-gated tools, identically to
+        // RunAsync — capability-gating is additive on top of permission validation, never a
+        // substitute for it.
+        var gate = new Mock<IPermissionGate>();
+        gate.Setup(g => g.EnsureCapabilityAsync(SqlEnvironment.Dev, Capability.ChangePreparation, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new PermissionValidationFailedException(SqlEnvironment.Dev, ["Validation could not be completed."]));
+        var actionRan = false;
+
+        await Assert.ThrowsAsync<McpException>(() => ToolSupport.RunCapabilityGatedAsync(
+            NewThrottle(), new ErrorSanitizer(), gate.Object, SqlEnvironment.Dev, Capability.ChangePreparation,
+            () => { actionRan = true; return Task.FromResult(1); },
+            CancellationToken.None));
+
+        Assert.False(actionRan);
+    }
+
+    /// <summary>
+    /// End-to-end proof (real PermissionGate) that Strict and MetadataOnly both reject
+    /// ChangePreparation even when the underlying permission inspection is completely clean —
+    /// this is a policy-level capability gap, not a permission-inspection failure.
+    /// </summary>
+    [Fact]
+    public async Task RunCapabilityGatedAsync_RealPermissionGate_StrictAndMetadataOnlyRejectChangePreparation()
+    {
+        var validator = new Mock<IPermissionValidator>();
+        validator.Setup(v => v.ValidateAsync(It.IsAny<SqlEnvironment>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PermissionValidationResult(true, []));
+
+        foreach (var policy in new[] { PermissionPolicy.Strict, PermissionPolicy.MetadataOnly })
+        {
+            var profile = new EnvironmentProfile(SqlEnvironment.Dev, "dev-sql", "db", true, null, true, false, null, policy);
+            var registry = new Mock<IEnvironmentRegistry>();
+            registry.Setup(r => r.TryGetProfile(SqlEnvironment.Dev, out profile)).Returns(true);
+            var gate = new PermissionGate(validator.Object, registry.Object, TimeProvider.System, NullLogger<PermissionGate>.Instance);
+            var actionRan = false;
+
+            await Assert.ThrowsAsync<McpException>(() => ToolSupport.RunCapabilityGatedAsync(
+                NewThrottle(), new ErrorSanitizer(), gate, SqlEnvironment.Dev, Capability.ChangePreparation,
+                () => { actionRan = true; return Task.FromResult(1); },
+                CancellationToken.None));
+
+            Assert.False(actionRan);
+        }
+    }
+
+    [Fact]
+    public async Task RunCapabilityGatedAsync_RealPermissionGate_ApprovedChangesGrantsChangePreparation()
+    {
+        var validator = new Mock<IPermissionValidator>();
+        validator.Setup(v => v.ValidateAsync(It.IsAny<SqlEnvironment>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PermissionValidationResult(true, []));
+
+        var profile = new EnvironmentProfile(SqlEnvironment.Dev, "dev-sql", "db", true, null, true, false, null, PermissionPolicy.ApprovedChanges);
+        var registry = new Mock<IEnvironmentRegistry>();
+        registry.Setup(r => r.TryGetProfile(SqlEnvironment.Dev, out profile)).Returns(true);
+        var gate = new PermissionGate(validator.Object, registry.Object, TimeProvider.System, NullLogger<PermissionGate>.Instance);
+        var actionRan = false;
+
+        var result = await ToolSupport.RunCapabilityGatedAsync(
+            NewThrottle(), new ErrorSanitizer(), gate, SqlEnvironment.Dev, Capability.ChangePreparation,
+            () => { actionRan = true; return Task.FromResult(1); },
+            CancellationToken.None);
+
+        Assert.True(actionRan);
+        Assert.Equal(1, result);
+    }
 }

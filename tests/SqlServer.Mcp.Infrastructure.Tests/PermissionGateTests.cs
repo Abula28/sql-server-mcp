@@ -254,4 +254,101 @@ public class PermissionGateTests
         // Still Strict, still rejects — nothing silently switched the policy after a failure.
         await Assert.ThrowsAsync<PermissionValidationFailedException>(() => gate.EnsureValidatedAsync(SqlEnvironment.Dev, CancellationToken.None));
     }
+
+    [Fact]
+    public async Task EnsureCapabilityAsync_Strict_RejectsChangePreparation_EvenWithCleanPrincipal()
+    {
+        var validator = new Mock<IPermissionValidator>();
+        validator.Setup(v => v.ValidateAsync(It.IsAny<SqlEnvironment>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PermissionValidationResult(true, []));
+
+        var gate = BuildGate(validator, RegistryFor(SqlEnvironment.Dev, PermissionPolicy.Strict));
+
+        var ex = await Assert.ThrowsAsync<CapabilityNotPermittedException>(
+            () => gate.EnsureCapabilityAsync(SqlEnvironment.Dev, Capability.ChangePreparation, CancellationToken.None));
+        Assert.Equal(Capability.ChangePreparation, ex.Capability);
+        Assert.Equal(PermissionPolicy.Strict, ex.Policy);
+    }
+
+    [Fact]
+    public async Task EnsureCapabilityAsync_MetadataOnly_RejectsChangePreparation_EvenWithCleanPrincipal()
+    {
+        var validator = new Mock<IPermissionValidator>();
+        validator.Setup(v => v.ValidateAsync(It.IsAny<SqlEnvironment>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PermissionValidationResult(true, []));
+
+        var gate = BuildGate(validator, RegistryFor(SqlEnvironment.Dev, PermissionPolicy.MetadataOnly));
+
+        await Assert.ThrowsAsync<CapabilityNotPermittedException>(
+            () => gate.EnsureCapabilityAsync(SqlEnvironment.Dev, Capability.ChangePreparation, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task EnsureCapabilityAsync_ApprovedChanges_GrantsChangePreparation_WhenInspectionSucceeds()
+    {
+        var validator = new Mock<IPermissionValidator>();
+        validator.Setup(v => v.ValidateAsync(It.IsAny<SqlEnvironment>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PermissionValidationResult(true, []));
+
+        var gate = BuildGate(validator, RegistryFor(SqlEnvironment.Dev, PermissionPolicy.ApprovedChanges));
+
+        await gate.EnsureCapabilityAsync(SqlEnvironment.Dev, Capability.ChangePreparation, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task EnsureCapabilityAsync_ApprovedChanges_StillGrantsChangePreparation_WithElevatedButDetectedPrincipal()
+    {
+        // ApprovedChanges downgrades elevation to a warning, same as MetadataOnly — this must
+        // not block the capability any more than it blocks bare metadata access.
+        var validator = new Mock<IPermissionValidator>();
+        validator.Setup(v => v.ValidateAsync(It.IsAny<SqlEnvironment>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PermissionValidationResult(false, ["Principal is a member of db_owner."]));
+
+        var gate = BuildGate(validator, RegistryFor(SqlEnvironment.Dev, PermissionPolicy.ApprovedChanges));
+
+        await gate.EnsureCapabilityAsync(SqlEnvironment.Dev, Capability.ChangePreparation, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task EnsureCapabilityAsync_ApprovedChanges_FailedInspection_StillFailsClosed()
+    {
+        var validator = new Mock<IPermissionValidator>();
+        validator.Setup(v => v.ValidateAsync(It.IsAny<SqlEnvironment>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PermissionValidationResult(false, ["Validation could not be completed."], InspectionFailed: true));
+
+        var gate = BuildGate(validator, RegistryFor(SqlEnvironment.Dev, PermissionPolicy.ApprovedChanges));
+
+        // The underlying gate throws PermissionValidationFailedException (access itself was
+        // never permitted) rather than CapabilityNotPermittedException — there is nothing to
+        // evaluate a capability against when the inspection didn't complete.
+        await Assert.ThrowsAsync<PermissionValidationFailedException>(
+            () => gate.EnsureCapabilityAsync(SqlEnvironment.Dev, Capability.ChangePreparation, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task EnsureCapabilityAsync_UnconfiguredEnvironment_FailsClosed()
+    {
+        var validator = new Mock<IPermissionValidator>();
+        var registry = new Mock<IEnvironmentRegistry>();
+        registry.Setup(r => r.TryGetProfile(SqlEnvironment.Preprod, out It.Ref<EnvironmentProfile>.IsAny)).Returns(false);
+
+        var gate = BuildGate(validator, registry);
+
+        await Assert.ThrowsAsync<PermissionValidationFailedException>(
+            () => gate.EnsureCapabilityAsync(SqlEnvironment.Preprod, Capability.ChangePreparation, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task EnsureCapabilityAsync_MetadataInspection_IsGrantedUnderEveryPolicy_WhenAccessPermitted()
+    {
+        var validator = new Mock<IPermissionValidator>();
+        validator.Setup(v => v.ValidateAsync(It.IsAny<SqlEnvironment>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PermissionValidationResult(true, []));
+
+        foreach (var policy in new[] { PermissionPolicy.Strict, PermissionPolicy.MetadataOnly, PermissionPolicy.ApprovedChanges })
+        {
+            var gate = BuildGate(validator, RegistryFor(SqlEnvironment.Dev, policy));
+            await gate.EnsureCapabilityAsync(SqlEnvironment.Dev, Capability.MetadataInspection, CancellationToken.None);
+        }
+    }
 }

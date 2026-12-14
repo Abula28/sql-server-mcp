@@ -39,15 +39,45 @@ This file governs any AI agent (Claude Code or otherwise) working **inside this 
 9. **Do not weaken `IErrorSanitizer`, `ISecretRedactor`, or `PermissionValidator`'s fail-closed
    behavior** to make a test pass or a feature more convenient. If a test is failing because
    validation correctly rejects bad input, fix the input, not the validation.
-10. **`PermissionPolicy.ApprovedChanges` and `Capability.ChangePreparation` are authorization
-    architecture, not a feature grant.** Never add a tool that executes, deploys, or applies a
-    database change, under any permission policy, without a separate, explicit decision to do
-    so (see the project's phased change-management plan). Granting `ChangePreparation` through
-    `CapabilityAuthorizer` must never be read as permission to build an execution path — any
-    future change-preparation tool must still only *prepare* an artifact for independent human
-    review, never apply it. Use `CapabilityAuthorizer.IsGranted`/`GrantedCapabilities`
-    (`SqlServer.Mcp.Core/Security/SecurityAbstractions.cs`) to ask what a policy permits —
-    never compare `PermissionPolicy` values directly in a tool or service.
+10. **`Capability.ChangePreparation` (granted only under `PermissionPolicy.ApprovedChanges`)
+    means "prepare an artifact for independent human review," never "execute" or "apply."**
+    `ChangeProposalTools` (`SqlServer.Mcp/Tools/ChangeProposalTools.cs`) may create, read, list,
+    submit-for-review, complete-review, and cancel a `ScriptProposal` — never execute its
+    script, never approve/reject/hand it off, and never accept an argument claiming a human did
+    either of those as proof. Every change-preparation tool must call
+    `ToolSupport.RunCapabilityGatedAsync` (which goes through
+    `IPermissionGate.EnsureCapabilityAsync` → `CapabilityAuthorizer`) — never compare
+    `PermissionPolicy` values directly in a tool or service.
+11. **`IChangeApprovalRecorder` (approve/reject/handoff/expire a proposal) must never be a
+    dependency of any `[McpServerToolType]` class, and `SqlServer.Mcp/Program.cs` must never
+    register it in the MCP host's DI container.** It is consumed only by the separate,
+    human-operated `SqlServer.Mcp.Approval` executable. This is enforced by
+    `ToolInventoryTests.NoToolTypeClass_DependsOnTheApprovalRecorder` — if you need a tool to
+    react to an approval decision, read the resulting status through
+    `IChangeProposalAuthoring`/`get_change_proposal`, never by adding an approval-recording
+    dependency to a tool.
+12. **A `ScriptProposal`'s `Script`, `Environment`, and `DatabaseName` are immutable after
+    creation.** Never add an "edit proposal" tool or method — if a script needs to change,
+    cancel the proposal and create a new one. This is what makes "approval refers to the exact
+    script content" a structural guarantee rather than a convention to remember.
+13. **Do not add arbitrary/dynamic SQL execution, automatic deployment, or any code path that
+    runs a proposal's script**, in this project or in `SqlServer.Mcp.Approval`, without the
+    separate, explicit, later decision described in `docs/SECURITY.md` "Future execution
+    integration." That document is a design boundary, not a standing authorization to build it.
+14. **Never describe `SqlServer.Mcp.Approval` as authenticating or authorizing an approver's
+    identity — it does not.** It proves only that a human ran a separate executable, not who
+    that human is. `ApproverIdentity`/`operatorIdentity` are self-reported, unauthenticated
+    free text. Do not add wording to README.md/docs/SECURITY.md that overstates this; see
+    "Approval utility identity and authorization boundary" in `docs/SECURITY.md` for the exact
+    claim this project does and does not make.
+15. **`ProposalTransitions` encodes two deliberate, tested invariants — reconcile code and docs
+    together if either ever needs to change, never one without the other:** every non-terminal
+    status (`Draft`, `PendingReview`, `PendingApproval`, `Approved`) can expire, and only
+    `Draft`/`PendingReview`/`PendingApproval` (never `Approved`) can be cancelled. `LoadAsync` in
+    `FileChangeProposalStore` applies expiry unconditionally on every call, not only from
+    `GetAsync`/`ListAsync` — any new read or mutation path must go through `LoadAsync` (directly
+    or via `MutateAsync`), never read the proposal file by some other means, or it will silently
+    reintroduce the "expiry depends on a prior read" bug this project has already fixed once.
 
 ## Permanent Git workflow (applies to every future session)
 
