@@ -37,6 +37,8 @@ SqlServer.Mcp/
         SqlServer.Mcp.Core.Tests/
         SqlServer.Mcp.Infrastructure.Tests/
         SqlServer.Mcp.Tests/
+        SqlServer.Mcp.Execution.IntegrationTests/   real, disposable SQL Server (Testcontainers) -
+                                                     requires Docker; see docs/LIMITATIONS.md
     scripts/
         dba-setup-template.sql              reviewed-by-DBA, manually executed only
     docs/
@@ -61,7 +63,11 @@ dotnet test
 ```
 
 All tests use synthetic/fake data and a disposable, uniquely-named Windows Credential Manager
-entry — no real database or real credential is ever used.
+entry — no real database or real credential is ever used. One test assembly,
+`tests/SqlServer.Mcp.Execution.IntegrationTests`, additionally starts a real, disposable SQL
+Server via Testcontainers and requires Docker — if Docker is unavailable, every test in that
+assembly reports Skipped (never a false Passed) rather than failing the whole run; see
+`docs/LIMITATIONS.md` "SQL Server integration testing requires Docker" for setup instructions.
 
 ## 3. Publish the MCP server
 
@@ -409,7 +415,13 @@ verifiable control:
   comfortable granting this execution path, never `sysadmin`, and ideally never the same login
   the metadata-only path uses either. `EnvironmentRegistry` **refuses to start** if
   `ExecutionCredentialKey` is ever configured identical to the metadata `CredentialKey` for the
-  same environment — this is checked and enforced, not just documented.
+  same environment, and `ExecutionConnectionFactory` additionally **refuses to connect** if the
+  two keys resolve to the same actual SQL login username even under two different key names —
+  both checked and enforced, not just documented. Neither check can verify the two logins are
+  scoped to meaningfully different permissions in SQL Server itself, or that the MCP host and
+  `SqlServer.Mcp.Execution` run under different Windows accounts (Windows Credential Manager is
+  scoped per Windows user, not per application) — see `docs/SECURITY.md` "Execution
+  authorization boundary" for those deployment prerequisites.
 - **What this does NOT solve**: it does not authenticate *who* ran `SqlServer.Mcp.Execution`.
   The operator identity recorded is self-reported, unauthenticated free text — identical
   caveat to the Approval utility's identity, see above. **If independent execution
