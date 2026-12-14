@@ -254,4 +254,50 @@ public class ToolSupportGatingTests
         Assert.True(actionRan);
         Assert.Equal(1, result);
     }
+
+    [Fact]
+    public async Task RunCapabilityGatedAsync_RealPermissionGate_ApprovedChangesGrantsExecutionResultInspection()
+    {
+        var validator = new Mock<IPermissionValidator>();
+        validator.Setup(v => v.ValidateAsync(It.IsAny<SqlEnvironment>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PermissionValidationResult(true, []));
+
+        var profile = new EnvironmentProfile(SqlEnvironment.Dev, "dev-sql", "db", true, null, true, false, null, PermissionPolicy.ApprovedChanges);
+        var registry = new Mock<IEnvironmentRegistry>();
+        registry.Setup(r => r.TryGetProfile(SqlEnvironment.Dev, out profile)).Returns(true);
+        var gate = new PermissionGate(validator.Object, registry.Object, TimeProvider.System, NullLogger<PermissionGate>.Instance);
+        var actionRan = false;
+
+        var result = await ToolSupport.RunCapabilityGatedAsync(
+            NewThrottle(), new ErrorSanitizer(), gate, SqlEnvironment.Dev, Capability.ExecutionResultInspection,
+            () => { actionRan = true; return Task.FromResult(1); },
+            CancellationToken.None);
+
+        Assert.True(actionRan);
+        Assert.Equal(1, result);
+    }
+
+    [Fact]
+    public async Task RunCapabilityGatedAsync_RealPermissionGate_StrictAndMetadataOnlyRejectExecutionResultInspection()
+    {
+        var validator = new Mock<IPermissionValidator>();
+        validator.Setup(v => v.ValidateAsync(It.IsAny<SqlEnvironment>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PermissionValidationResult(true, []));
+
+        foreach (var policy in new[] { PermissionPolicy.Strict, PermissionPolicy.MetadataOnly })
+        {
+            var profile = new EnvironmentProfile(SqlEnvironment.Dev, "dev-sql", "db", true, null, true, false, null, policy);
+            var registry = new Mock<IEnvironmentRegistry>();
+            registry.Setup(r => r.TryGetProfile(SqlEnvironment.Dev, out profile)).Returns(true);
+            var gate = new PermissionGate(validator.Object, registry.Object, TimeProvider.System, NullLogger<PermissionGate>.Instance);
+            var actionRan = false;
+
+            await Assert.ThrowsAsync<McpException>(() => ToolSupport.RunCapabilityGatedAsync(
+                NewThrottle(), new ErrorSanitizer(), gate, SqlEnvironment.Dev, Capability.ExecutionResultInspection,
+                () => { actionRan = true; return Task.FromResult(1); },
+                CancellationToken.None));
+
+            Assert.False(actionRan);
+        }
+    }
 }
