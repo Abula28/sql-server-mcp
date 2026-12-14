@@ -38,22 +38,31 @@ full test suite before considering any change complete). `docs/SECURITY.md` and
 
 `ApprovedChanges`/`Capability.ChangePreparation` permit *preparing* a `ScriptProposal`
 (`ChangeProposalTools`: create/get/list/submit-for-review/complete-review/cancel) — never
-executing, approving, rejecting, or handing one off. `IChangeApprovalRecorder` (the only
-interface that can record those decisions) must never be a dependency of any MCP tool or
-registered in `SqlServer.Mcp/Program.cs`'s DI container; only the separate, human-operated
-`SqlServer.Mcp.Approval` executable consumes it — enforced by
-`ToolInventoryTests.NoToolTypeClass_DependsOnTheApprovalRecorder`. A proposal's script,
-environment, and database name are immutable after creation — never add an "edit" tool. Never
-add arbitrary/dynamic SQL execution or automatic deployment without the separate, explicit
-decision described in `docs/SECURITY.md` "Future execution integration." Always go through
+executing, approving, rejecting, or handing one off. `Capability.ExecutionResultInspection`
+permits only *reading* an execution's status/result (`ExecutionResultTools`) — never claiming,
+starting, or deciding one. `IChangeApprovalRecorder` and `IExecutionLifecycleRecorder` (the
+only interfaces that can record a decision or run a script) must never be a dependency of any
+MCP tool or registered in `SqlServer.Mcp/Program.cs`'s DI container; only the separate,
+human-operated `SqlServer.Mcp.Approval`/`SqlServer.Mcp.Execution` executables consume them —
+enforced by `ToolInventoryTests.NoToolTypeClass_DependsOnTheApprovalRecorder`/
+`NoToolTypeClass_DependsOnTheExecutionLifecycleRecorder`. A proposal's script, environment, and
+database name are immutable after creation — never add an "edit" tool. The only code path that
+runs a proposal's script is `SqlScriptExecutor`, invoked only by `SqlServer.Mcp.Execution` —
+never add a second one, and never let the MCP host reference it. Always go through
 `ToolSupport.RunCapabilityGatedAsync`/`CapabilityAuthorizer` — never compare `PermissionPolicy`
 values directly in a tool or service.
 
-`SqlServer.Mcp.Approval` proves a human ran a separate process, never who that human is —
-never describe it as authenticating or authorizing an approver's identity (see
-`docs/SECURITY.md` "Approval utility identity and authorization boundary"). Expiry is applied
-unconditionally inside `FileChangeProposalStore.LoadAsync` on every call, not only from reads —
-any new code path touching a proposal must go through `LoadAsync`/`MutateAsync`, never read
-the file by another means. `ProposalTransitions` encodes two tested invariants: every
-non-terminal status can expire, and only `Draft`/`PendingReview`/`PendingApproval` (never
-`Approved`) can be cancelled — change code and docs together if either ever needs revisiting.
+`SqlServer.Mcp.Approval`/`SqlServer.Mcp.Execution` prove a human ran a separate process, never
+who that human is — never describe either as authenticating or authorizing an
+approver's/operator's identity (see `docs/SECURITY.md` "Approval utility identity and
+authorization boundary" / "Execution authorization boundary"). Execution additionally requires
+its own, independently provisioned SQL credential (`ExecutionCredentialKey`, never equal to
+the metadata `CredentialKey`, never Integrated Auth) — `EnvironmentRegistry`/
+`ExecutionConnectionFactory` must keep failing closed if that independence is ever violated or
+unconfigured; do not weaken either check. Expiry is applied unconditionally inside
+`FileChangeProposalStore.LoadAsync` on every call, not only from reads — any new code path
+touching a proposal must go through `LoadAsync`/`MutateAsync`, never read the file by another
+means. `ProposalTransitions` encodes several tested invariants: `Draft`/`PendingReview`/
+`PendingApproval`/`Approved` can expire, `ExecutionPending`/`Executing` deliberately cannot
+(only manual resolution), and only `Draft`/`PendingReview`/`PendingApproval` (never `Approved`)
+can be cancelled — change code and docs together if any of these ever needs revisiting.

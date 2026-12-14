@@ -9,10 +9,14 @@ credential.
 - **Change preparation** (only under the `ApprovedChanges` policy — see below): preparing a
   proposed SQL script of **any kind** — SELECT, INSERT, UPDATE, DELETE, MERGE, CREATE, ALTER,
   DROP, TRUNCATE, procedure execution, multi-statement/transactional scripts, migrations — as a
-  checksummed, immutable proposal for independent review and a human approval decision. **This
-  server never executes a script, under any policy.** Execution remains the responsibility of
-  your organization's own, separately authorized deployment mechanism — see
-  "Change-management workflow" below for exactly what is and isn't implemented.
+  checksummed, immutable proposal for independent review and a human approval decision.
+- **Authorized execution** (only under `ApprovedChanges`, only through the separate
+  `SqlServer.Mcp.Execution` utility — never through any MCP tool): running an *already
+  Approved* script against the target database using its own, independently provisioned
+  credential. **No MCP tool anywhere in this project can execute, claim, or approve a script,
+  under any policy.** Claude Code (or any MCP client) can prepare a proposal and read back its
+  execution result, but cannot cause it to run — see "Authorized SQL script execution" below
+  for exactly what is and isn't implemented, and the specific boundary this project relies on.
 
 See `docs/SECURITY.md` for the full security model and `docs/LIMITATIONS.md` for known gaps.
 
@@ -28,6 +32,7 @@ SqlServer.Mcp/
         SqlServer.Mcp/                 MCP server host + tool definitions (stdio)
         SqlServer.Mcp.Setup/            manual credential provisioning utility
         SqlServer.Mcp.Approval/         manual change-proposal approval utility (NOT an MCP tool)
+        SqlServer.Mcp.Execution/        manual authorized SQL execution utility (NOT an MCP tool)
     tests/
         SqlServer.Mcp.Core.Tests/
         SqlServer.Mcp.Infrastructure.Tests/
@@ -172,18 +177,24 @@ specific environment only; policies are never shared or inferred across Dev/Prep
 | Elevated principal (e.g. `db_owner`) detected | ❌ blocks access | ⚠️ permitted, loud warning | ⚠️ permitted, loud warning |
 | Failed permission inspection | ❌ blocks access | ❌ blocks access | ❌ blocks access |
 | Change-proposal tools (`create_change_proposal`, review, etc. — see below) | ❌ rejected | ❌ rejected | ✅ |
+| `get_execution_result` (read-only execution status/result) | ❌ rejected | ❌ rejected | ✅ |
 | Approving, rejecting, or handing off a proposal via any MCP tool | ❌ no such tool exists under any policy |
-| Any tool that executes SQL or mutates the database | ❌ no such tool exists under any policy |
+| Claiming or executing a proposal via any MCP tool | ❌ no such tool exists under any policy |
+| Merely enabling `ApprovedChanges` approving/authorizing any specific script | ❌ never — see below |
 
-**`ApprovedChanges` adds change-*preparation* only — never execution.** It unlocks the
-`create_change_proposal`/`get_change_proposal`/`list_change_proposals`/
+**`ApprovedChanges` unlocks three things, all gated through the centralized
+`CapabilityAuthorizer` (`SqlServer.Mcp.Core.Security`) so `Strict`/`MetadataOnly` reject every
+one of them outright:** change-*preparation* MCP tools
+(`create_change_proposal`/`get_change_proposal`/`list_change_proposals`/
 `submit_change_proposal_for_review`/`complete_change_proposal_review`/`cancel_change_proposal`/
-`get_change_proposal_audit_log` MCP tools (see "Change-management workflow" below), gated
-through the centralized `CapabilityAuthorizer` (`SqlServer.Mcp.Core.Security`) so `Strict` and
-`MetadataOnly` reject every one of them outright, with the same fail-closed permission
-inspection as every other tool. **No MCP tool anywhere in this project — under any policy — can
-approve, reject, hand off, or execute a proposal.** That is done exclusively by a human running
-the separate `SqlServer.Mcp.Approval` utility directly in their own terminal; see below.
+`get_change_proposal_audit_log`), the read-only `get_execution_result` tool, and — for the
+*separate, human-operated* utilities only, never for any MCP tool — the ability to approve a
+proposal (`SqlServer.Mcp.Approval`) and the ability to execute an approved one
+(`SqlServer.Mcp.Execution`). **No MCP tool anywhere in this project — under any policy — can
+approve, reject, hand off, claim, or execute a proposal, and configuring `ApprovedChanges` for
+an environment never, by itself, authorizes any individual script** — every script still
+requires its own independent human review, approval, and (for execution) a separate claim-time
+re-verification. See "Authorized SQL script execution" below.
 
 The only reason to change the policy away from `Strict` for metadata-only purposes is the same
 one that justified `MetadataOnly`: an existing developer account that already holds elevated
@@ -208,15 +219,18 @@ field (a typo) makes the server refuse to start, rather than silently running wi
 
 ### Change-management workflow (`ApprovedChanges` only)
 
-This section describes exactly what is implemented today. It is a change-*preparation* and
-*review* workflow, not a deployment pipeline — nothing here executes SQL.
+This section describes exactly what is implemented today: preparing and reviewing a proposal,
+and a human recording an approval/rejection/handoff decision. See "Authorized SQL script
+execution" below for the separate, also-human-operated mechanism that can actually run an
+approved script — nothing an MCP tool can reach executes SQL, in this section or that one.
 
-**Proposal lifecycle:**
+**Proposal lifecycle** (see "Authorized SQL script execution" below for the `ExecutionPending`/
+`Executing`/`Succeeded`/`Failed`/`ExecutionOutcomeUnknown` states reachable from `Approved`):
 
 ```
 Draft --submit--> PendingReview --review complete--> PendingApproval --?--> Approved --handoff--> HandedOff
-  |                    |                                   |                   |
-  +------cancel--------+------------cancel-----------------+                   |
+  |                    |                                   |                   |      \
+  +------cancel--------+------------cancel-----------------+                   |       --claim--> (see execution lifecycle)
   |                    |                                   |                   |
   +------expires-------+--------------expires---------------+------expires------+
                                                              |
@@ -312,11 +326,144 @@ boundary" for the full discussion.
 }
 ```
 
-**What is explicitly NOT implemented** (future-phase design only, see `docs/SECURITY.md`
-"Future execution integration"): any tool or mechanism that executes an approved script, any
-automatic deployment, any status transition that happens without a human directly running
-`SqlServer.Mcp.Approval`, and any claim that `HandedOff` means the script ran successfully — it
-only means a human recorded that they handed it to your deployment mechanism.
+**What this phase does NOT implement**: any MCP tool that executes, claims, or approves a
+script, under any policy; any automatic deployment; any status transition that happens without
+a human directly running `SqlServer.Mcp.Approval` or `SqlServer.Mcp.Execution`; and any claim
+that `HandedOff` means the script ran successfully — it only means a human recorded that they
+handed it to your organization's own deployment mechanism, external to this project entirely.
+
+### Authorized SQL script execution (`ApprovedChanges` only)
+
+An **`Approved`** proposal can be run through this project's own authorized execution
+mechanism as an alternative to `HandedOff` — an organization uses one or the other for a given
+proposal, never both. Like approval, **no MCP tool can reach any part of this** — claiming,
+starting, or recording an execution outcome is reachable only through the separate
+`SqlServer.Mcp.Execution` utility, run directly by a human. `get_execution_result` is the one
+MCP tool that can see the outcome, read-only, after the fact.
+
+**Execution lifecycle** (from `Approved`):
+
+```
+Approved --claim--> ExecutionPending --start--> Executing --+--> Succeeded
+                          |                         |        +--> Failed
+                          |                         |        +--> ExecutionOutcomeUnknown
+                          +------(manual resolve)----+---------------^
+                          (only RemainsUnknown is reachable here — see below)
+```
+
+- **`Approved` → `ExecutionPending`**: claiming. The exact script checksum and target
+  environment are **re-verified fresh, immediately before claiming** — the same pattern as
+  recording an approval decision — and the claim is **atomic**: if two attempts race (the real
+  case this project defends against is the same proposal somehow being claimed twice), exactly
+  one succeeds and the other is rejected, backed by the same real OS-level per-proposal file
+  lock described in "Change-management workflow" above. A proposal can be claimed at most once
+  — ever; there is no "re-claim" or "re-execute" for a proposal that reached any terminal
+  outcome. If the script needs to run again, that requires a new proposal.
+- **`ExecutionPending` → `Executing`**: persisted to disk **before** the first SQL batch is
+  issued, specifically so a crashed execution process leaves durable evidence that execution
+  was attempted, rather than silently reverting to looking like nothing happened.
+- **`Executing` → `Succeeded`/`Failed`/`ExecutionOutcomeUnknown`**: a SQL Server error (a real
+  response from the server) is `Failed`; a cancellation, timeout, or dropped connection is
+  `ExecutionOutcomeUnknown` — **never guessed as success or failure**, because SQL Server's own
+  transactional handling of an interrupted connection is not observable from the client side.
+  See "SQL execution semantics" in `docs/SECURITY.md` for exactly how batches are run and
+  classified.
+- **`ExecutionPending`/`Executing` never auto-expire** — unlike every other non-terminal
+  status, because generic time-based expiry would misrepresent an in-flight or already-claimed
+  execution as "nothing was ever acted upon." A proposal stuck in either status (e.g. after a
+  crashed execution process) can only be resolved by a human running
+  `SqlServer.Mcp.Execution`'s manual-resolution option, into `Succeeded`, `Failed`, or
+  `ExecutionOutcomeUnknown` based on their own direct investigation of the target database —
+  **never automatically, and never retried**. Only `ExecutionOutcomeUnknown` is reachable this
+  way from `ExecutionPending` (nothing is known to have actually run yet); all three are
+  reachable from `Executing`.
+
+**Running an authorized execution:**
+
+```powershell
+dotnet publish src\SqlServer.Mcp.Execution\SqlServer.Mcp.Execution.csproj `
+    -c Release -r win-x64 --self-contained false `
+    -o ~\path\to\sql-server-mcp\publish\execution
+
+~\path\to\sql-server-mcp\publish\execution\SqlServer.Mcp.Execution.exe
+```
+
+Like the Approval utility, `ChangeProposalsDirectory` in this utility's own `appsettings.json`
+must point at the same physical directory as the MCP server and `SqlServer.Mcp.Approval`. The
+utility re-displays the exact script, requires you to retype its checksum to confirm, prompts
+for your (self-reported, unauthenticated — see below) identity, and only then claims and runs
+it — one batch at a time, split on `GO` separator lines (see "SQL execution semantics").
+
+**Execution authorization boundary — the most important part of this phase, read before relying
+on it.** Process separation (a human had to run a different executable) makes AI self-approval
+and AI-triggered execution structurally impossible, exactly as it does for approval — but by
+itself it is **not** a strong enough boundary for something that applies real, potentially
+destructive changes to a database. This project adds one further, concrete, independently
+verifiable control:
+
+- **Execution requires its own, separately provisioned SQL credential — never the one the MCP
+  server's metadata path uses, and never Windows Integrated Authentication.** Configure
+  `ExecutionCredentialKey` per environment in `SqlServer.Mcp.Execution`'s own
+  `appsettings.json`, and provision the actual secret under that key with the existing Setup
+  utility — a DBA should scope that SQL login to exactly the permissions your organization is
+  comfortable granting this execution path, never `sysadmin`, and ideally never the same login
+  the metadata-only path uses either. `EnvironmentRegistry` **refuses to start** if
+  `ExecutionCredentialKey` is ever configured identical to the metadata `CredentialKey` for the
+  same environment — this is checked and enforced, not just documented.
+- **What this does NOT solve**: it does not authenticate *who* ran `SqlServer.Mcp.Execution`.
+  The operator identity recorded is self-reported, unauthenticated free text — identical
+  caveat to the Approval utility's identity, see above. **If independent execution
+  authorization cannot be meaningfully established in your deployment** (e.g. you cannot
+  provision a genuinely separate credential, or cannot restrict who can run this executable),
+  **do not use this mechanism** — use `HandedOff` and your organization's own, already-trusted
+  deployment process instead. This project would rather you fail closed onto the external path
+  than rely on a weaker in-project substitute. See `docs/SECURITY.md` "Execution authorization
+  boundary" for the full discussion.
+
+**Configuration** (per-environment, in `SqlServer.Mcp.Execution`'s own `appsettings.json` only
+— the MCP host's configuration never needs or uses these fields):
+
+```json
+{
+  "SqlServerMcp": {
+    "ChangeProposalsDirectory": "C:\\shared\\sql-server-mcp\\change-proposals",
+    "ConnectTimeoutSeconds": 10,
+    "MaxExecutionDurationSeconds": 300,
+    "ExecutionCommandTimeoutSeconds": 60,
+    "MaxExecutionResultSets": 5,
+    "MaxExecutionResultRows": 50,
+    "MaxExecutionCellLength": 2000,
+    "Environments": {
+      "Dev": { "ServerName": "...", "DatabaseName": "...", "ExecutionCredentialKey": "dev-execution-key" }
+    }
+  }
+}
+```
+
+**Example end-to-end workflow**, Dev environment configured `ApprovedChanges`:
+
+1. In Claude Code: *"Create a change proposal to add an index on dbo.Orders.CustomerId in
+   Dev"* → `create_change_proposal` → `Draft`.
+2. *"Submit it for review"* → `submit_change_proposal_for_review` → `PendingReview`.
+3. *"Review this proposal for blast radius using get_dependencies and
+   get_referencing_objects, then record the findings"* → `complete_change_proposal_review` →
+   `PendingApproval`. (This step can be another AI agent or a human; recording a positive
+   recommendation here is never itself an approval.)
+4. A human runs `SqlServer.Mcp.Approval`, reads the exact script, retypes its checksum, and
+   approves → `Approved`.
+5. A human (the same person or someone else, per your organization's policy) runs
+   `SqlServer.Mcp.Execution`, re-reads the exact script, retypes its checksum again, and
+   executes → `ExecutionPending` → `Executing` → `Succeeded` (or `Failed`/`ExecutionOutcomeUnknown`).
+6. In Claude Code: *"What was the result of that proposal?"* → `get_execution_result` →
+   reports status, rows affected, and any sanitized error — read-only, after the fact.
+7. If the outcome was `ExecutionOutcomeUnknown`, a human investigates the target database
+   directly and resolves it via `SqlServer.Mcp.Execution`'s manual-resolution option.
+
+**Upgrading an existing `ApprovedChanges` installation to add execution**: this is additive —
+existing proposals, approvals, and the `HandedOff` path are completely unaffected; nothing
+about them changes. Execution stays unavailable (and `ClaimForExecutionAsync` fails closed)
+until you deliberately publish `SqlServer.Mcp.Execution` and provision a dedicated
+`ExecutionCredentialKey` for an environment — there is no way to reach it by accident.
 
 ## 5. Register the MCP server in an existing Claude Code project
 
