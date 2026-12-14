@@ -215,14 +215,35 @@ convenience that skips human review:
 
 ## Authorized SQL script execution (`SqlServer.Mcp.Execution`)
 
-- **No real SQL Server integration testing.** As documented in `docs/SECURITY.md` "SQL
-  execution testing boundary," `SqlScriptExecutor`'s actual ADO.NET interaction is not covered
-  by this project's automated test suite — only the orchestration logic around it (claiming,
-  state transitions, audit) and the pure `SqlBatchSplitter` text-processing logic are. This is
-  consistent with this repository's standing constraint that no live SQL Server exists in CI or
-  local development, but it means the real connection-open/batch-execution path has only been
-  verified by direct code review, not by an automated regression test, at the time of this
-  writing.
+- **SQL Server integration testing requires Docker.** `tests/SqlServer.Mcp.Execution.IntegrationTests`
+  exercises `SqlScriptExecutor`'s actual ADO.NET interaction — SELECT/multiple result sets,
+  INSERT/UPDATE/DELETE, CREATE/ALTER, stored procedures, multi-statement scripts, `GO`-separated
+  batches, explicit transaction commit/rollback, SQL errors, partial execution, timeouts,
+  cancellation, server-side connection interruption, and the full claim→execute→record lifecycle
+  (duplicate-execution prevention, accurate status reporting) — against a REAL, disposable SQL
+  Server started via Testcontainers (`Testcontainers.MsSql`), never a company database or real
+  credential. This is a SEPARATE assembly from the fast, Docker-free unit test projects
+  (`SqlServer.Mcp.Infrastructure.Tests`, which still covers only the orchestration logic and the
+  pure `SqlBatchSplitter` text-processing logic without a real connection).
+
+  **This assembly requires a working Docker (or compatible OCI container runtime) daemon
+  reachable by the Testcontainers library.** Every test is a `[SkippableFact]` gated by
+  `SqlServerContainerFixture`, which attempts to start the container once per test run and, if
+  that fails for ANY reason (Docker not installed, daemon not running, no permission to the
+  Docker socket, no network access to pull the image), marks every test in the assembly
+  Skipped — never a false Passed, and never a Failed that looks like a product defect. **In this
+  project's own development/CI environment at the time of this writing, Docker is not
+  installed, so this assembly's 18 tests report Skipped, not Passed** — this is an environment
+  limitation of where the code was written, not a claim that the scenarios above have been
+  verified end-to-end. To actually run them:
+
+  1. Install Docker Desktop (Windows/Mac) or the Docker Engine (Linux), and confirm
+     `docker info` succeeds.
+  2. From the repository root, run `dotnet test tests/SqlServer.Mcp.Execution.IntegrationTests`.
+  3. The first run pulls `mcr.microsoft.com/mssql/server:2022-latest` (several hundred MB);
+     subsequent runs reuse the cached image. Each test run starts and tears down its own
+     container — nothing persists between runs, and nothing here ever touches a company
+     database or a real credential.
 - **`GO` repeat-count batches (`GO 3`) are not supported.** `SqlBatchSplitter` only recognizes a
   bare `GO` line as a separator; the sqlcmd repeat-count form is passed through as literal SQL
   text, which SQL Server then rejects as a syntax error. A script relying on this feature will

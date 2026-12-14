@@ -31,11 +31,14 @@ This file governs any AI agent (Claude Code or otherwise) working **inside this 
    takes caller input exclusively as validated, parameterized arguments, and returns bounded,
    paginated results. Add a corresponding entry to `ToolInventoryTests.ExpectedToolNames` and
    to `ForbiddenNameFragments` review.
-8. **Run the full test suite (`dotnet test`) before considering any change complete.** There
-   is no live SQL Server in CI or local dev for this repo — tests use fakes/mocks and a real
-   (but disposable, uniquely-keyed) Windows Credential Manager entry. Do not claim a change
-   is "verified against a real database" unless you actually connected to a disposable test
-   instance and say so explicitly.
+8. **Run the full test suite (`dotnet test`) before considering any change complete.** Most of
+   this repo's tests use fakes/mocks and a real (but disposable, uniquely-keyed) Windows
+   Credential Manager entry, never a live SQL Server. The one exception is
+   `tests/SqlServer.Mcp.Execution.IntegrationTests`, which runs against a real, disposable SQL
+   Server started via Testcontainers — but ONLY if Docker is available; if it is not, every
+   test in that assembly reports Skipped, never a false Passed. Do not claim a change is
+   "verified against a real database" unless that assembly actually ran (not skipped) and you
+   say so explicitly, distinct from the rest of the suite passing.
 9. **Do not weaken `IErrorSanitizer`, `ISecretRedactor`, or `PermissionValidator`'s fail-closed
    behavior** to make a test pass or a feature more convenient. If a test is failing because
    validation correctly rejects bad input, fix the input, not the validation.

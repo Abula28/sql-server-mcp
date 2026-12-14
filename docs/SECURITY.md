@@ -625,17 +625,25 @@ confirming that separately, never run automatically by anything in this project.
 
 ## SQL execution testing boundary
 
-This phase's automated test suite covers the security-critical orchestration logic — claiming,
-duplicate-claim prevention, authorization re-verification, the full state machine, manual
-resolution, and audit trail — entirely through `FileChangeProposalStore`'s
-`IExecutionLifecycleRecorder` implementation, fed synthetic `BatchExecutionResult` values
-directly, with no real SQL Server involved. `SqlBatchSplitter` (pure text processing) is also
-directly unit tested. **`SqlScriptExecutor`'s actual ADO.NET interaction — opening a real
-`SqlConnection` and running real batches against a real SQL Server — is NOT covered by this
-project's automated test suite**, consistent with this repository's standing constraint that no
-live SQL Server exists in CI or local development (see `CLAUDE.md`). Validating that path
-requires a real, disposable, non-company SQL Server instance and is a manual/future integration
-testing task, not something claimed as verified here.
+Two distinct kinds of automated coverage exist for execution, deliberately kept in separate
+test assemblies:
+
+- **`tests/SqlServer.Mcp.Infrastructure.Tests` (unit tests, no Docker required, always run).**
+  Covers the security-critical orchestration logic — claiming, duplicate-claim prevention,
+  authorization re-verification, the full state machine, manual resolution, and audit trail —
+  entirely through `FileChangeProposalStore`'s `IExecutionLifecycleRecorder` implementation, fed
+  synthetic `BatchExecutionResult` values directly, with no real SQL Server involved.
+  `SqlBatchSplitter` (pure text processing) and `ExecutionConnectionFactory`'s fail-closed
+  configuration checks are also directly unit tested here.
+- **`tests/SqlServer.Mcp.Execution.IntegrationTests` (real SQL Server, requires Docker).**
+  Covers `SqlScriptExecutor`'s actual ADO.NET interaction — opening a real `SqlConnection` and
+  running real batches, including multiple result sets, DDL, stored procedures,
+  `GO`-separated batches, explicit transactions, SQL errors, partial execution, timeouts,
+  cancellation, and server-side connection interruption — against a real, disposable SQL Server
+  started via Testcontainers, never a company database. **This assembly requires Docker; if it
+  is unavailable, every test in it reports Skipped, not Passed** — see `docs/LIMITATIONS.md`
+  "SQL Server integration testing requires Docker" for exactly what this means in this
+  repository's own development environment and how to run the suite somewhere Docker exists.
 
 ## Configurable TLS settings — secure by default, explicit to change
 
