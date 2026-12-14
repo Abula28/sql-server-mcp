@@ -60,24 +60,53 @@ This file governs any AI agent (Claude Code or otherwise) working **inside this 
     creation.** Never add an "edit proposal" tool or method — if a script needs to change,
     cancel the proposal and create a new one. This is what makes "approval refers to the exact
     script content" a structural guarantee rather than a convention to remember.
-13. **Do not add arbitrary/dynamic SQL execution, automatic deployment, or any code path that
-    runs a proposal's script**, in this project or in `SqlServer.Mcp.Approval`, without the
-    separate, explicit, later decision described in `docs/SECURITY.md` "Future execution
-    integration." That document is a design boundary, not a standing authorization to build it.
+13. **The only code path anywhere in this repository that runs a proposal's script is
+    `SqlScriptExecutor` (`SqlServer.Mcp.Infrastructure.Execution`), invoked only by
+    `SqlServer.Mcp.Execution`.** Never add a second execution path, never let the MCP host
+    (`SqlServer.Mcp/Program.cs`) reference `SqlScriptExecutor`/`ExecutionConnectionFactory`/
+    `IExecutionLifecycleRecorder` in any way, and never add a tool, config flag, or argument
+    that lets an MCP caller trigger execution directly or indirectly. Do not add arbitrary or
+    dynamic SQL execution anywhere in this project.
 14. **Never describe `SqlServer.Mcp.Approval` as authenticating or authorizing an approver's
     identity — it does not.** It proves only that a human ran a separate executable, not who
     that human is. `ApproverIdentity`/`operatorIdentity` are self-reported, unauthenticated
     free text. Do not add wording to README.md/docs/SECURITY.md that overstates this; see
     "Approval utility identity and authorization boundary" in `docs/SECURITY.md` for the exact
     claim this project does and does not make.
-15. **`ProposalTransitions` encodes two deliberate, tested invariants — reconcile code and docs
-    together if either ever needs to change, never one without the other:** every non-terminal
-    status (`Draft`, `PendingReview`, `PendingApproval`, `Approved`) can expire, and only
-    `Draft`/`PendingReview`/`PendingApproval` (never `Approved`) can be cancelled. `LoadAsync` in
-    `FileChangeProposalStore` applies expiry unconditionally on every call, not only from
-    `GetAsync`/`ListAsync` — any new read or mutation path must go through `LoadAsync` (directly
-    or via `MutateAsync`), never read the proposal file by some other means, or it will silently
-    reintroduce the "expiry depends on a prior read" bug this project has already fixed once.
+15. **`ProposalTransitions` encodes several deliberate, tested invariants — reconcile code and
+    docs together if any ever needs to change, never one without the other:** `Draft`,
+    `PendingReview`, `PendingApproval`, and `Approved` can all expire; `ExecutionPending` and
+    `Executing` deliberately CANNOT (expiry would misrepresent an in-flight/claimed execution
+    as "nothing was ever acted upon" — only manual resolution to `ExecutionOutcomeUnknown`
+    exists from those two); only `Draft`/`PendingReview`/`PendingApproval` (never `Approved`)
+    can be cancelled. `LoadAsync` in `FileChangeProposalStore` applies expiry unconditionally on
+    every call, not only from `GetAsync`/`ListAsync` — any new read or mutation path must go
+    through `LoadAsync` (directly or via `MutateAsync`), never read the proposal file by some
+    other means, or it will silently reintroduce the "expiry depends on a prior read" bug this
+    project has already fixed once.
+16. **Execution requires its own, independently provisioned SQL credential — never reuse the
+    metadata path's `CredentialKey`, and never add an Integrated Authentication fallback for
+    execution.** `EnvironmentRegistry` must keep refusing to start
+    (`ExecutionCredentialNotIndependentException`) if `ExecutionCredentialKey` ever equals
+    `CredentialKey` for the same environment, and `ExecutionConnectionFactory` must keep
+    refusing to open a connection (`ExecutionCredentialNotConfiguredException`) if
+    `ExecutionCredentialKey` is unset or unprovisioned. Do not add a code path that makes either
+    check optional, configurable away, or bypassable — see `docs/SECURITY.md` "Execution
+    authorization boundary" for why this is this project's primary defense for execution, not
+    just a convenience check.
+17. **Never describe `SqlServer.Mcp.Execution` as authenticating or authorizing an operator's
+    identity — it does not, for the identical reason `SqlServer.Mcp.Approval` does not (rule
+    14).** Process separation plus credential separation prove "an independent human, with
+    access to a separately provisioned secret, ran this" — never *which* human, nor that they
+    were authorized to execute this specific script. If a deployment cannot establish a
+    genuinely separate execution credential, the correct answer is "use `HandedOff` instead,"
+    never "relax the credential-independence check to make adoption easier."
+18. **Before adding any new execution-adjacent capability, check whether it requires a new
+    `Capability` enum value gated through `CapabilityAuthorizer`/`RunCapabilityGatedAsync` —
+    never let an MCP tool infer permission from policy name comparison, and never let a tool
+    depend on `IExecutionLifecycleRecorder`** (enforced by
+    `ToolInventoryTests.NoToolTypeClass_DependsOnTheExecutionLifecycleRecorder`). Only
+    `IExecutionResultReader` (read-only) may be an MCP tool dependency.
 
 ## Permanent Git workflow (applies to every future session)
 

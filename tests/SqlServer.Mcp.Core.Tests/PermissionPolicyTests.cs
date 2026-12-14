@@ -180,13 +180,14 @@ public class CapabilityAuthorizerTests
     }
 
     [Fact]
-    public void ApprovedChanges_Permitted_GrantsMetadataInspectionAndChangePreparation()
+    public void ApprovedChanges_Permitted_GrantsMetadataInspectionChangePreparationAndExecutionResultInspection()
     {
         var granted = CapabilityAuthorizer.GrantedCapabilities(PermissionPolicy.ApprovedChanges, Permitted());
 
         Assert.Contains(Capability.MetadataInspection, granted);
         Assert.Contains(Capability.ChangePreparation, granted);
-        Assert.Equal(2, granted.Count);
+        Assert.Contains(Capability.ExecutionResultInspection, granted);
+        Assert.Equal(3, granted.Count);
     }
 
     [Theory]

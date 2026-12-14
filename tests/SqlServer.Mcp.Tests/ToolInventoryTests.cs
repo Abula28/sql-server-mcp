@@ -28,6 +28,7 @@ public class ToolInventoryTests
         "create_change_proposal", "get_change_proposal", "list_change_proposals",
         "submit_change_proposal_for_review", "complete_change_proposal_review",
         "cancel_change_proposal", "get_change_proposal_audit_log",
+        "get_execution_result",
     ];
 
     private static readonly string[] ForbiddenNameFragments =
@@ -41,7 +42,7 @@ public class ToolInventoryTests
         // itself is intentionally allowed (that's the capability-gated preparation surface);
         // these fragments guard the specific verbs that must never appear on an MCP-reachable
         // tool name.
-        "approve", "reject", "deploy", "handoff", "hand_off", "execute",
+        "approve", "reject", "deploy", "handoff", "hand_off", "execute", "claim",
     ];
 
     private static IEnumerable<(string Name, MethodInfo Method)> DiscoverTools()
@@ -155,6 +156,30 @@ public class ToolInventoryTests
         {
             var constructorParameterTypes = type.GetConstructors().SelectMany(c => c.GetParameters()).Select(p => p.ParameterType);
             Assert.DoesNotContain(typeof(IChangeApprovalRecorder), constructorParameterTypes);
+        }
+    }
+
+    /// <summary>
+    /// Same structural guarantee as <see cref="NoToolTypeClass_DependsOnTheApprovalRecorder"/>,
+    /// for execution: <see cref="IExecutionLifecycleRecorder"/> (claim/start/complete/resolve an
+    /// execution) must never be a dependency of any MCP tool class. The only interface a tool
+    /// may depend on for execution-related data is the read-only
+    /// <see cref="IExecutionResultReader"/> — see <see cref="ExecutionResultTools"/>. The
+    /// separate, human-operated execution utility is the sole consumer of
+    /// <see cref="IExecutionLifecycleRecorder"/>; if this test ever fails, a tool was wired to
+    /// the execution-claiming interface and must be fixed before merging, not have this test
+    /// loosened.
+    /// </summary>
+    [Fact]
+    public void NoToolTypeClass_DependsOnTheExecutionLifecycleRecorder()
+    {
+        var assembly = typeof(EnvironmentTools).Assembly;
+        var toolTypeClasses = assembly.GetTypes().Where(t => t.GetCustomAttribute<McpServerToolTypeAttribute>() is not null);
+
+        foreach (var type in toolTypeClasses)
+        {
+            var constructorParameterTypes = type.GetConstructors().SelectMany(c => c.GetParameters()).Select(p => p.ParameterType);
+            Assert.DoesNotContain(typeof(IExecutionLifecycleRecorder), constructorParameterTypes);
         }
     }
 }

@@ -23,6 +23,18 @@ public sealed class CredentialNotConfiguredException(string environmentName)
     : Exception($"No credential is configured for environment '{environmentName}'. Run the Setup utility manually to provision one.");
 
 /// <summary>
+/// Raised at startup when an environment's <c>ExecutionCredentialKey</c> is configured to the
+/// exact same value as its <c>CredentialKey</c> — defeating the purpose of requiring a
+/// separate, dedicated SQL credential for authorized execution (see
+/// <see cref="EnvironmentProfile.ExecutionCredentialKey"/>). Fails closed by refusing to
+/// register the environment's profile at all, exactly like
+/// <see cref="InvalidPermissionPolicyConfigurationException"/> — a configuration mistake this
+/// security-relevant must be loud, never silently accepted.
+/// </summary>
+public sealed class ExecutionCredentialNotIndependentException(string environmentName)
+    : Exception($"Environment '{environmentName}' configures ExecutionCredentialKey identical to CredentialKey. The authorized execution credential must be a separate, dedicated secret — never the same credential used for metadata access.");
+
+/// <summary>
 /// Raised when the OS-protected credential store itself could not be read — distinct from
 /// <see cref="CredentialNotConfiguredException"/> (nothing provisioned under that key, a
 /// configuration problem) versus this (the store was reachable but reading it failed for some
@@ -65,7 +77,15 @@ public sealed record EnvironmentProfile(
     bool Encrypt,
     bool TrustServerCertificate,
     string? HostNameInCertificate,
-    PermissionPolicy PermissionPolicy = PermissionPolicy.Strict);
+    PermissionPolicy PermissionPolicy = PermissionPolicy.Strict,
+    // Windows Credential Manager target name for the SEPARATE, dedicated SQL credential the
+    // authorized execution utility must use — never the same key as CredentialKey above, and
+    // never populated via Windows Integrated Authentication. Null/unset on every profile the
+    // MCP host itself resolves (the MCP host's own configuration never sets this field at all
+    // — see docs/SECURITY.md "Execution authorization boundary"); only the separate execution
+    // utility's own configuration populates it. ExecutionConnectionFactory fails closed if this
+    // is missing or equal to CredentialKey.
+    string? ExecutionCredentialKey = null);
 
 /// <summary>
 /// Raised at startup when an environment's configured <c>PermissionPolicy</c> value cannot be
@@ -168,6 +188,17 @@ public enum Capability
     /// <see cref="CapabilityAuthorizer"/>.
     /// </summary>
     ChangePreparation,
+
+    /// <summary>
+    /// Read-only inspection of an execution attempt's status and result for a proposal —
+    /// whether it is pending/executing/succeeded/failed/unknown, batch-level outcomes, bounded
+    /// result data, and sanitized error detail. Only <see cref="PermissionPolicy.ApprovedChanges"/>
+    /// grants this. Granting it never, by itself, creates any way to CLAIM a proposal for
+    /// execution, start one, or influence its outcome — see <see cref="IExecutionResultReader"/>
+    /// (the only interface this capability gates) versus <see cref="IExecutionLifecycleRecorder"/>
+    /// (which no MCP tool can reach, regardless of capability).
+    /// </summary>
+    ExecutionResultInspection,
 }
 
 /// <summary>
@@ -189,7 +220,7 @@ public static class CapabilityAuthorizer
 {
     private static readonly IReadOnlySet<Capability> None = new HashSet<Capability>();
     private static readonly IReadOnlySet<Capability> MetadataOnlyCapabilities = new HashSet<Capability> { Capability.MetadataInspection };
-    private static readonly IReadOnlySet<Capability> ApprovedChangesCapabilities = new HashSet<Capability> { Capability.MetadataInspection, Capability.ChangePreparation };
+    private static readonly IReadOnlySet<Capability> ApprovedChangesCapabilities = new HashSet<Capability> { Capability.MetadataInspection, Capability.ChangePreparation, Capability.ExecutionResultInspection };
 
     public static IReadOnlySet<Capability> GrantedCapabilities(PermissionPolicy policy, PermissionPolicyOutcome outcome)
     {

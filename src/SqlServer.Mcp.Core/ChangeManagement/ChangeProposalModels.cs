@@ -51,6 +51,56 @@ public enum ProposalStatus
     /// own outcome.
     /// </summary>
     HandedOff,
+
+    /// <summary>
+    /// <b>Atomically claimed</b> for execution by <see cref="IExecutionLifecycleRecorder.ClaimForExecutionAsync"/>
+    /// — the exact script checksum and target environment were re-verified fresh at the moment
+    /// of claiming, immediately before any SQL runs. Claiming is the alternative to
+    /// <see cref="HandedOff"/>: an organization uses ONE or the other for a given approved
+    /// proposal, never both. Reaching this status is not evidence anything has executed yet —
+    /// see <see cref="Executing"/>.
+    /// </summary>
+    ExecutionPending,
+
+    /// <summary>
+    /// The claimed script is actively running against the target database. This status is
+    /// persisted to disk BEFORE the first SQL batch is issued specifically so that a process
+    /// crash, a killed process, or a severed connection mid-script leaves durable evidence that
+    /// execution was attempted and its outcome is unknown — see <see cref="ExecutionOutcomeUnknown"/>.
+    /// Nothing in this project automatically resolves a proposal stuck in this status; it
+    /// requires a human to investigate the target database directly and record what they found.
+    /// </summary>
+    Executing,
+
+    /// <summary>
+    /// Every batch in the script completed without a SQL Server error and without an
+    /// unrecoverable connection interruption. This means the SQL Server round-trips all
+    /// returned successfully — it does NOT mean the change had the intended effect; see
+    /// <c>VerificationInstructions</c> on <see cref="ScriptProposal"/> for the human-authored
+    /// verification step this status does not replace.
+    /// </summary>
+    Succeeded,
+
+    /// <summary>
+    /// A batch in the script returned a definite SQL Server error (a real response FROM the
+    /// server, not a connection-level failure) and execution stopped at that point. Earlier
+    /// batches in the same script may have already applied their effects — this server never
+    /// assumes a multi-batch script can be safely rolled back as a unit; see
+    /// `docs/SECURITY.md` "SQL execution semantics."
+    /// </summary>
+    Failed,
+
+    /// <summary>
+    /// Execution was interrupted in a way that does NOT definitively indicate success or
+    /// failure — a connection timeout, a dropped connection, a client-side cancellation, or a
+    /// process crash while <see cref="Executing"/>. SQL Server's own transactional behavior on
+    /// disconnect is not something this server can observe from the client side, so this status
+    /// deliberately refuses to guess. Resolving it requires a human to check the target database
+    /// directly and record the outcome via <c>RecordManualResolutionAsync</c>; this project
+    /// never automatically retries, and never automatically reclassifies this as success or
+    /// failure.
+    /// </summary>
+    ExecutionOutcomeUnknown,
 }
 
 /// <summary>
@@ -83,6 +133,13 @@ public enum ProposalStatus
 /// proposal would let `cancel_change_proposal` — an MCP-tool-reachable, AI-callable
 /// operation — silently retract a decision a human already made, which this project's
 /// approval-integrity model treats as the wrong direction for this specific case to move.</item>
+/// <item><b><see cref="ProposalStatus.ExecutionPending"/> and <see cref="ProposalStatus.Executing"/>
+/// deliberately do NOT auto-expire</b>, unlike every other non-terminal status. Generic,
+/// time-based expiry means "nothing was ever acted upon" — which is false the moment execution
+/// has actually been claimed or started. A proposal stuck in either status can only be resolved
+/// by a human via <c>RecordManualResolutionAsync</c>, into
+/// <see cref="ProposalStatus.ExecutionOutcomeUnknown"/> — never silently relabeled "expired"
+/// (which would misrepresent what happened) and never automatically retried.</item>
 /// </list>
 /// </summary>
 public static class ProposalTransitions
@@ -92,14 +149,24 @@ public static class ProposalTransitions
         [ProposalStatus.Draft] = [ProposalStatus.PendingReview, ProposalStatus.Cancelled, ProposalStatus.Expired],
         [ProposalStatus.PendingReview] = [ProposalStatus.PendingApproval, ProposalStatus.Cancelled, ProposalStatus.Expired],
         [ProposalStatus.PendingApproval] = [ProposalStatus.Approved, ProposalStatus.Rejected, ProposalStatus.Cancelled, ProposalStatus.Expired],
-        [ProposalStatus.Approved] = [ProposalStatus.HandedOff, ProposalStatus.Expired],
-        // Rejected, Expired, Cancelled, and HandedOff are all terminal: nothing transitions out
-        // of them. A rejected or expired proposal cannot be "re-approved" — a new proposal (with
-        // its own identifier and checksum) must be created instead.
+        // Approved is the fork in the road: either HandedOff (an external, separately
+        // authorized deployment mechanism) or ExecutionPending (this project's own authorized
+        // execution mechanism — see IExecutionLifecycleRecorder). An organization uses one or
+        // the other for a given proposal, never both.
+        [ProposalStatus.Approved] = [ProposalStatus.HandedOff, ProposalStatus.ExecutionPending, ProposalStatus.Expired],
+        [ProposalStatus.ExecutionPending] = [ProposalStatus.Executing, ProposalStatus.ExecutionOutcomeUnknown],
+        [ProposalStatus.Executing] = [ProposalStatus.Succeeded, ProposalStatus.Failed, ProposalStatus.ExecutionOutcomeUnknown],
+        // Rejected, Expired, Cancelled, HandedOff, Succeeded, Failed, and ExecutionOutcomeUnknown
+        // are all terminal: nothing transitions out of them. A rejected, expired, or
+        // already-executed proposal cannot be "re-approved" or "re-executed" — a new proposal
+        // (with its own identifier and checksum) must be created instead.
         [ProposalStatus.Rejected] = [],
         [ProposalStatus.Expired] = [],
         [ProposalStatus.Cancelled] = [],
         [ProposalStatus.HandedOff] = [],
+        [ProposalStatus.Succeeded] = [],
+        [ProposalStatus.Failed] = [],
+        [ProposalStatus.ExecutionOutcomeUnknown] = [],
     };
 
     /// <summary>True only for a transition explicitly present in the allow-list above. An
@@ -262,18 +329,113 @@ public enum ChangeAuditEventType
     Expired,
     Cancelled,
     HandedOff,
+    ExecutionClaimed,
+    ExecutionStarted,
+    ExecutionCompleted,
+    ExecutionFailed,
+    ExecutionOutcomeUnknown,
+    ExecutionManuallyResolved,
 }
 
 /// <summary>
 /// One immutable, append-only audit entry. <see cref="Detail"/> is always free of credentials
 /// or secrets by construction — nothing in the change-management subsystem ever touches a
 /// connection string or credential, so there is nothing secret to accidentally capture here.
+/// Execution-related events (<see cref="ChangeAuditEventType.ExecutionClaimed"/> through
+/// <see cref="ChangeAuditEventType.ExecutionManuallyResolved"/>) additionally never carry raw
+/// result data or unsanitized SQL error text — see <see cref="ExecutionRecord"/> for where
+/// sanitized execution detail actually lives.
 /// </summary>
 public sealed record ChangeAuditEvent(
     Guid ProposalId,
     ChangeAuditEventType EventType,
     DateTimeOffset TimestampUtc,
     string Detail);
+
+/// <summary>
+/// Outcome of attempting to run one SQL batch (one segment of the approved script, as split by
+/// a <c>GO</c> batch separator — see `docs/SECURITY.md` "SQL execution semantics"). Captures
+/// exactly what <c>SqlCommand.ExecuteReaderAsync</c> + <c>IDataReader</c> naturally expose,
+/// generically, regardless of whether the batch was a SELECT, an INSERT/UPDATE/DELETE, a DDL
+/// statement, or a procedure call — this project does not special-case execution per
+/// statement type. <see cref="ColumnNames"/>/<see cref="SampleRows"/> capture only the FIRST
+/// result set this batch produced (if any), bounded by configured limits — every cell is
+/// stringified and length-capped. This may contain real database content; see
+/// `docs/SECURITY.md` "Results and resource limits" for the sensitivity caveat this carries,
+/// identical in spirit to the one already documented for returned object definitions.
+/// </summary>
+public sealed record BatchExecutionResult(
+    int BatchIndex,
+    int? RowsAffected,
+    int ResultSetCount,
+    IReadOnlyList<string> ColumnNames,
+    IReadOnlyList<IReadOnlyList<string?>> SampleRows,
+    bool ResultDataTruncated,
+    TimeSpan Duration,
+    bool Succeeded);
+
+public enum ExecutionOutcome
+{
+    /// <summary>Every batch completed without a definite SQL Server error or an unrecoverable
+    /// connection interruption.</summary>
+    Succeeded,
+
+    /// <summary>A batch returned a definite SQL Server error (a real response FROM the server).
+    /// Execution stopped at that batch; earlier batches' effects are not assumed rolled back.</summary>
+    Failed,
+
+    /// <summary>Execution was interrupted in a way that does not definitively indicate success
+    /// or failure (timeout, dropped connection, cancellation, process crash). Requires manual
+    /// verification against the target database — never automatically reclassified.</summary>
+    Unknown,
+}
+
+public enum ExecutionManualResolutionAction
+{
+    /// <summary>A human investigated the target database directly and confirmed the script's
+    /// effects were applied.</summary>
+    ConfirmedSucceeded,
+
+    /// <summary>A human investigated the target database directly and confirmed the script's
+    /// effects were NOT applied (or were only partially applied and the partial state was
+    /// otherwise handled, e.g. by a DBA-run compensating script outside this project).</summary>
+    ConfirmedFailed,
+
+    /// <summary>A human investigated and the outcome genuinely could not be determined with
+    /// confidence — recorded as such rather than guessed.</summary>
+    RemainsUnknown,
+}
+
+/// <summary>
+/// The durable record of one execution attempt for one proposal — at most one per proposal,
+/// since a proposal that reaches any terminal execution outcome can never be re-claimed (see
+/// <see cref="ProposalTransitions"/>; a script that needs to run again requires a new proposal
+/// with its own id and checksum). Produced and updated exclusively through
+/// <see cref="IExecutionLifecycleRecorder"/> — no MCP tool can reach that interface, mirroring
+/// exactly how <see cref="IChangeApprovalRecorder"/> is kept out of the MCP tool surface.
+///
+/// <see cref="AuthorizationEvidence"/> records WHAT was checked immediately before execution
+/// (status, checksum, and environment re-verification — never a raw secret, never full script
+/// content) so the audit trail shows execution was gated, without needing to re-derive that
+/// from code. <see cref="SanitizedError"/>, when present, has already passed through the same
+/// <c>IErrorSanitizer</c> every other tool in this project uses — never a raw
+/// <c>SqlException</c> message, connection string, or credential.
+/// </summary>
+public sealed record ExecutionRecord(
+    Guid ProposalId,
+    SqlEnvironment Environment,
+    string DatabaseName,
+    string ApprovedScriptChecksumHex,
+    string AuthorizationEvidence,
+    string OperatorIdentity,
+    DateTimeOffset ClaimedAtUtc,
+    DateTimeOffset? StartedAtUtc,
+    DateTimeOffset? CompletedAtUtc,
+    ExecutionOutcome? Outcome,
+    IReadOnlyList<BatchExecutionResult> BatchResults,
+    string? SanitizedError,
+    bool ManuallyResolved,
+    string? ManualResolutionNote);
 
 public sealed class ProposalNotFoundException(Guid proposalId)
     : Exception($"No change proposal exists with id '{proposalId}'.")

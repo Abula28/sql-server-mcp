@@ -251,4 +251,63 @@ public class EnvironmentRegistryTests
             ["Dev"] = new EnvironmentConfig { ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = true, PermissionPolicy = "" },
         }));
     }
+
+    [Fact]
+    public void ExecutionCredentialKey_IdenticalToCredentialKey_ThrowsExecutionCredentialNotIndependentException()
+    {
+        var ex = Assert.Throws<ExecutionCredentialNotIndependentException>(() => Build(new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Dev"] = new EnvironmentConfig
+            {
+                ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = false,
+                CredentialKey = "shared-key", ExecutionCredentialKey = "shared-key",
+            },
+        }));
+
+        Assert.Contains("Dev", ex.Message);
+    }
+
+    [Fact]
+    public void ExecutionCredentialKey_DifferentFromCredentialKey_PropagatesIntoProfile()
+    {
+        var registry = Build(new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Dev"] = new EnvironmentConfig
+            {
+                ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = false,
+                CredentialKey = "metadata-key", ExecutionCredentialKey = "execution-key",
+            },
+        });
+
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Dev, out var profile));
+        Assert.Equal("metadata-key", profile.CredentialKey);
+        Assert.Equal("execution-key", profile.ExecutionCredentialKey);
+    }
+
+    [Fact]
+    public void ExecutionCredentialKey_Unset_DefaultsToNull_AndDoesNotConflictWithIntegratedAuthMetadataPath()
+    {
+        var registry = Build(new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Dev"] = new EnvironmentConfig { ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = true },
+        });
+
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Dev, out var profile));
+        Assert.Null(profile.ExecutionCredentialKey);
+    }
+
+    [Fact]
+    public void ExecutionCredentialKey_IsIndependentPerEnvironment()
+    {
+        var registry = Build(new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Dev"] = new EnvironmentConfig { ServerName = "dev-sql", DatabaseName = "AppDb", UseIntegratedAuth = true, ExecutionCredentialKey = "dev-exec-key" },
+            ["Preprod"] = new EnvironmentConfig { ServerName = "preprod-sql", DatabaseName = "AppDb", UseIntegratedAuth = true },
+        });
+
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Dev, out var dev));
+        Assert.True(registry.TryGetProfile(SqlEnvironment.Preprod, out var preprod));
+        Assert.Equal("dev-exec-key", dev.ExecutionCredentialKey);
+        Assert.Null(preprod.ExecutionCredentialKey);
+    }
 }

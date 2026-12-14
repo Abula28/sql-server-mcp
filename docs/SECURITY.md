@@ -79,11 +79,15 @@ direction, at runtime.
   itself couldn't run. Grants only `MetadataInspection`, identically to Strict.
 - **ApprovedChanges**. Identical access-outcome semantics to MetadataOnly (successful inspection
   always permits access with elevated findings downgraded to a warning; failed inspection still
-  blocks access). The one difference: when access is permitted, it additionally grants the
-  `ChangePreparation` capability. **As of this phase, no MCP tool exercises `ChangePreparation`
-  — granting it only prepares the authorization architecture for a future change-management
-  phase; it does not add any executable capability to the server today.** See "Capability
-  authorization architecture" below.
+  blocks access). The one difference: when access is permitted, it additionally grants
+  `ChangePreparation` (the `create_change_proposal`/review/cancel MCP tools) and
+  `ExecutionResultInspection` (the read-only `get_execution_result` MCP tool). **Neither
+  capability lets an MCP tool execute, approve, reject, claim, or hand off anything** —
+  preparing a proposal and reading an execution's result are the only things either capability
+  actually grants; approving (`SqlServer.Mcp.Approval`) and executing
+  (`SqlServer.Mcp.Execution`) remain reachable only through separate, human-operated
+  executables that no MCP tool is wired to, regardless of policy. See "Capability authorization
+  architecture" below.
 
 All three policies are enforced through the same single function,
 `PermissionPolicyDecision.Evaluate` (`SqlServer.Mcp.Core/Security/SecurityAbstractions.cs`) —
@@ -123,35 +127,36 @@ security-relevant configuration error, not a "this environment isn't set up yet"
 ## Capability authorization architecture
 
 `Capability` (`SqlServer.Mcp.Core/Security/SecurityAbstractions.cs`) is a centralized,
-closed enum of operation classes this server's tools can perform — currently
-`MetadataInspection` and `ChangePreparation`. `CapabilityAuthorizer.GrantedCapabilities(policy,
+closed enum of operation classes this server's tools can perform — `MetadataInspection`,
+`ChangePreparation`, and `ExecutionResultInspection`. `CapabilityAuthorizer.GrantedCapabilities(policy,
 outcome)` is the single place that decides which capabilities a given `PermissionPolicy` grants
 for a given call's `PermissionPolicyOutcome`, so individual tools and services never compare
-`PermissionPolicy` values directly — they ask this type instead. This exists specifically so a
-future change-management phase can add new capabilities and the tools that exercise them
-without re-deriving policy comparisons across the codebase.
+`PermissionPolicy` values directly — they ask this type instead.
 
 - If `PermissionPolicyOutcome.AccessPermitted` is false — inspection failed, or the policy
   itself rejected access — **no capability is granted, including `MetadataInspection`.** There
   is nothing to authorize an operation against when access was never permitted in the first
   place.
 - `Strict` and `MetadataOnly` grant only `MetadataInspection` when access is permitted.
-- `ApprovedChanges` grants `MetadataInspection` and `ChangePreparation` when access is
-  permitted.
+- `ApprovedChanges` grants `MetadataInspection`, `ChangePreparation`, and
+  `ExecutionResultInspection` when access is permitted.
 - A policy value outside the defined enum grants nothing, defensively, even though
   `PermissionPolicyDecision.Evaluate` already forces such a value's outcome to
   `AccessPermitted: false` — `CapabilityAuthorizer` does not rely on that upstream guarantee
   alone.
 
-As of this phase, `ChangePreparation` is exercised by `ChangeProposalTools`
-(`SqlServer.Mcp/Tools/ChangeProposalTools.cs`) through `ToolSupport.RunCapabilityGatedAsync`,
-which calls `IPermissionGate.EnsureCapabilityAsync` — the single centralized choke point that
-runs the mandatory permission inspection (unchanged, fail-closed) and then checks the required
-capability via `CapabilityAuthorizer`, all before the tool's own logic runs. No tool compares
-`PermissionPolicy` values directly; `ToolInventoryTests.EveryToolTypeClass_DependsOnThePermissionGate`
-and the change-management-specific tests guard this. `ChangePreparation` still only ever means
-*preparing* a proposal — see "General SQL script proposal model" and "Script handling" below
-for what that does and does not include.
+`ChangePreparation` is exercised by `ChangeProposalTools`
+(`SqlServer.Mcp/Tools/ChangeProposalTools.cs`) and `ExecutionResultInspection` by
+`ExecutionResultTools` (`SqlServer.Mcp/Tools/ExecutionResultTools.cs`), both through
+`ToolSupport.RunCapabilityGatedAsync`, which calls `IPermissionGate.EnsureCapabilityAsync` —
+the single centralized choke point that runs the mandatory permission inspection (unchanged,
+fail-closed) and then checks the required capability via `CapabilityAuthorizer`, all before the
+tool's own logic runs. No tool compares `PermissionPolicy` values directly;
+`ToolInventoryTests.EveryToolTypeClass_DependsOnThePermissionGate` and the
+change-management/execution-specific tests guard this. Neither capability lets a tool execute,
+claim, approve, reject, or hand off anything — see "General SQL script proposal model",
+"Script handling", and "Execution authorization boundary" below for exactly what each does and
+does not include.
 
 ## General SQL script proposal model
 
@@ -402,61 +407,168 @@ project does not implement that, and does not claim to.
   attempting to keyword-filter "safe" scripts from "dangerous" ones would be both incomplete
   (the same mitigation this project already rejects for its existing metadata queries — see
   "Defense in depth" above) and would misrepresent a filtering heuristic as a security
-  boundary. The security boundary here is structural: no tool executes the script, under any
-  policy, ever.
+  boundary. **The security boundary is structural, not keyword-based: no MCP tool executes a
+  script, under any policy, ever** — the only code path that can is
+  `SqlServer.Mcp.Execution`, a separate executable no MCP tool is wired to.
 - **The exact script text is preserved.** `FileChangeProposalStore` persists `Script` verbatim
-  and never reformats, truncates, or otherwise silently modifies a proposal once created.
-- **Nothing in the change-management subsystem issues a `CommandType.Text` call against the
-  target database with the proposal's script.** `FileChangeProposalStore` only reads and writes
-  local JSON files under `ChangeProposalsDirectory` — it has no `ISqlConnectionFactory`
-  dependency at all, and the existing metadata-query repository (`SqlMetadataRepository`) has
-  no dependency on the change-management subsystem either. The two are architecturally
-  independent; a defect in one cannot grant capability in the other.
+  and never reformats, truncates, or otherwise silently modifies a proposal once created. The
+  authorized execution mechanism (below) runs precisely this text — the same immutability and
+  checksum-binding that protects approval protects execution identically.
+- **The change-proposal preparation subsystem itself still never issues a `CommandType.Text`
+  call against the target database.** `FileChangeProposalStore` only reads and writes local
+  JSON files under `ChangeProposalsDirectory` — it has no `ISqlConnectionFactory` dependency at
+  all, and the existing metadata-query repository (`SqlMetadataRepository`) has no dependency
+  on the change-management subsystem either. SQL execution itself lives entirely in
+  `SqlServer.Mcp.Infrastructure.Execution` (`SqlScriptExecutor`/`ExecutionConnectionFactory`),
+  used only by `SqlServer.Mcp.Execution` — a defect in proposal preparation cannot grant SQL
+  execution capability, and a defect in execution cannot forge a proposal's approval.
 
-## Future execution integration — explicitly not implemented in this phase
+## Execution authorization boundary
 
-This phase implements preparation, review, and a human-recorded approval/rejection/handoff
-decision. It does **not** implement, and this repository contains no code path for, any of the
-following — they are documented here as the design boundary a future, separate phase would
-need to define, not as a roadmap commitment:
+This phase's single most important design decision: an authorized SQL execution mechanism,
+and exactly what makes it a *meaningful* boundary rather than mere process separation.
 
-- **Integration boundary.** Any future execution mechanism must be a process entirely separate
-  from this MCP server and from `SqlServer.Mcp.Approval` — consistent with "Keep approval and
-  execution responsibilities separate" — and must itself independently enforce every
-  restriction in this document (no credential exposure to an AI agent, no Production access,
-  mandatory human sign-off). This server would, at most, supply the exact approved script text
-  and its checksum for the execution mechanism to act on; it would never invoke that mechanism
-  itself.
-- **Human approval requirement.** Execution must never be triggered by anything other than an
-  explicit human action, separate from (not merely downstream of) the `Approved` status this
-  phase already requires a human to set.
-- **Database principal requirements.** Any execution path would need its own dedicated
-  principal and permission review — the principal this server's own metadata queries use must
-  never be assumed adequate or reused for execution, since this server's own permission
-  inspection is designed around read-only/metadata access, not around what a write-capable
-  principal would need reviewed.
-- **Environment restrictions.** The same Dev/Preprod-only restriction (never Production) that
-  governs every other part of this project would apply identically.
-- **Result handling.** Execution success/failure must be reported from direct, independent
-  evidence produced by the execution mechanism itself — never inferred from `HandedOff`, from
-  this server's own state, or from an AI agent's claim.
-- **Timeouts and cancellation.** A long-running or multi-statement script's execution lifecycle
-  (partial failure, mid-script cancellation, transactional rollback behavior) is a correctness
-  concern for the execution mechanism to define and test independently; this server's own
-  `RequestThrottle`/cancellation-token plumbing governs only its own MCP tool calls and has no
-  bearing on an external execution process.
-- **Verification requirements.** `VerificationInstructions` on the proposal is author-supplied
-  guidance for a human to confirm the change's effect after execution — it is not run
-  automatically by anything in this project, in this phase or any future one implied by this
-  document alone.
-- **Audit requirements.** Any execution integration would need its own audit trail, correlated
-  with (but not replacing) this phase's proposal audit log, and must never record credentials
-  or secrets — identical to the constraint this phase already applies to
-  `ChangeAuditEvent.Detail`.
-- **Security limitations.** Everything in `docs/LIMITATIONS.md` about dependency-metadata
-  incompleteness, permission-inspection scope, and redaction limits remains true for any
-  execution-phase design — none of those gaps are closed by this phase, and a future phase must
-  not assume they are.
+**Why process separation alone is not enough for execution.** It is sufficient for approval
+(see "Approval utility identity and authorization boundary" above) because approval only
+records a decision — the worst a forged approval enables is a *recorded claim*, still subject
+to everything downstream. Execution applies real, potentially destructive changes directly to
+a database. A capability this consequential needs an independently verifiable control, not
+just "a different process had to run."
+
+**The control this project adds: a genuinely separate, independently provisioned credential.**
+`EnvironmentProfile.ExecutionCredentialKey` is a Windows Credential Manager key distinct from
+the metadata path's `CredentialKey`, used only by `ExecutionConnectionFactory`
+(`SqlServer.Mcp.Infrastructure.Execution`) — never by `SqlConnectionFactory`/
+`WindowsCredentialProvider`, the MCP host's own connection path. Concretely:
+
+- `EnvironmentRegistry` **refuses to start** (`ExecutionCredentialNotIndependentException`) if
+  an environment's `ExecutionCredentialKey` is configured identical to its `CredentialKey` —
+  checked and enforced at startup, not merely documented as a best practice.
+- `ExecutionConnectionFactory` **always** requires `ExecutionCredentialKey` to be set and
+  provisioned — there is no Windows Integrated Authentication fallback for execution, unlike
+  the metadata path. Integrated Auth here would mean "whichever Windows account this process
+  happens to run under," which this project has no way to verify is actually a different
+  identity than whatever runs the MCP server; requiring an explicit, separately provisioned SQL
+  credential is the concrete, fail-closed substitute for that unverifiable assumption.
+  `ExecutionCredentialNotConfiguredException` is thrown — before any connection is attempted —
+  if this isn't satisfied.
+- `ExecutionConnectionFactory` never sets `ApplicationIntent=ReadOnly` (which
+  `WindowsCredentialProvider` hardcodes for the metadata path) — reusing that connection-string
+  builder for execution would silently misroute writes to a read-only Always On replica, or
+  fail outright.
+- The MCP host (`SqlServer.Mcp/Program.cs`) never references `ExecutionConnectionFactory`,
+  `SqlScriptExecutor`, or `IExecutionLifecycleRecorder` at all — there is no configuration flag,
+  no tool argument, and no code path by which the MCP server process could grant itself
+  execution capability. `ToolInventoryTests.NoToolTypeClass_DependsOnTheExecutionLifecycleRecorder`
+  enforces this structurally.
+- **Database target independence.** `SqlServer.Mcp.Execution` validates, before claiming
+  anything, that the proposal's declared `DatabaseName` matches the environment's own
+  configured `DatabaseName` from `EnvironmentRegistry` — refusing to claim or execute on a
+  mismatch. The connection itself is always built from the registry's `ServerName`/
+  `DatabaseName`, never from proposal content, exactly like the metadata path.
+
+**What this still does NOT solve — read this before treating execution as "safe enough":**
+exactly as with `SqlServer.Mcp.Approval`, `SqlServer.Mcp.Execution` does not authenticate *who*
+ran it. The operator identity is self-reported, unauthenticated free text (see "Approval
+utility identity and authorization boundary" above — the identical caveat applies here
+verbatim). Process separation plus credential separation together prove "a human, operating
+independently of the MCP server, with access to a separately provisioned secret, ran this
+script" — they do NOT prove that specific human was authorized to make that call. **If your
+deployment model cannot establish a genuinely separate credential** (e.g. you have no DBA
+process to provision one, or no way to restrict who can run this executable), **this project's
+own position is to fail closed: do not use this mechanism.** Use `HandedOff` and your
+organization's own, already-trusted deployment process instead, rather than relying on a
+weaker in-project substitute dressed up as equivalent. This project will never implement a
+"simpler" execution path that skips the separate-credential requirement to make adoption
+easier — that would be exactly the "weaker mechanism" this document's own design principle
+rejects.
+
+**Never treat a confirmation string or an unkeyed SHA-256 checksum as proof of human
+identity.** Retyping the checksum (required by both `SqlServer.Mcp.Approval` and
+`SqlServer.Mcp.Execution`) proves the operator saw and acknowledged the exact content — it is
+integrity confirmation, not an identity or authorization credential; anyone with access to run
+either executable can type it.
+
+## SQL execution semantics
+
+`SqlScriptExecutor` (`SqlServer.Mcp.Infrastructure.Execution`) runs an approved script batch by
+batch against an already-open `SqlConnection`, without special-casing any particular statement
+type — the same `SqlCommand.ExecuteReaderAsync`/`IDataReader` code path handles `SELECT`,
+`INSERT`/`UPDATE`/`DELETE`, DDL, and procedure calls identically, generically.
+
+- **Batch splitting** on `GO` separator lines is delegated to `SqlBatchSplitter` — a bare `GO`
+  line (case-insensitive, any surrounding whitespace) separates batches; the sqlcmd repeat-count
+  form (`GO 3`) is NOT recognized and is passed through as literal (invalid) SQL text, which SQL
+  Server itself then rejects. This is a documented limitation, never a silent mis-execution.
+- **Failure classification**: a `SqlException` is a definite response FROM SQL Server — the
+  batch did not succeed, and the run stops there, classified `Failed`. Anything else
+  (cancellation, timeout, a broken connection) is ambiguous — SQL Server's own transactional
+  handling of an interrupted connection is not observable from the client side — and is
+  classified `Unknown`, never guessed as either outcome.
+- **No automatic transaction wrapping.** `SqlScriptExecutor` never wraps the script, or any
+  batch of it, in an ambient transaction the script didn't itself request. If the approved
+  script contains its own `BEGIN TRAN`/`COMMIT`/`ROLLBACK`, that runs exactly as written; if it
+  does not, a failure partway through leaves exactly whatever partial effects the
+  already-completed batches had. **This project never assumes a script can be safely wrapped or
+  rolled back as a unit** — see `docs/LIMITATIONS.md` for the practical implication.
+- **Command timeouts** (`ExecutionCommandTimeoutSeconds`, per batch) and an overall
+  **`MaxExecutionDurationSeconds`** wall-clock ceiling (enforced via `CancellationToken`) both
+  classify as `Unknown` on expiry — a timeout is a client-side interruption, not a definite
+  server response, for the same reason cancellation is.
+- **The exact approved script is what runs — nothing is rewritten.** `SqlServer.Mcp.Execution`
+  passes the `ScriptProposal.Script` returned by the just-completed, freshly-re-verified
+  `ClaimForExecutionAsync` call directly to `SqlScriptExecutor` — never a separately re-typed or
+  reformatted copy.
+
+## Results and resource limits
+
+Every batch's outcome is captured as a `BatchExecutionResult`: rows affected (from
+`SqlDataReader.RecordsAffected`, generic across statement types), the first result set's column
+names and a bounded sample of its rows (stringified, length-capped per cell), a truncation
+flag, and duration. Limits are configured server-wide in `SqlServer.Mcp.Execution`'s own
+`appsettings.json`: `MaxExecutionResultSets`, `MaxExecutionResultRows`, `MaxExecutionCellLength`.
+Exceeding any of them sets `ResultDataTruncated: true` on the affected batch rather than
+silently dropping data with no indication it was capped — consistent with this project's
+existing "report incompleteness, never hide it" pattern (see "Listing observability" above).
+
+Captured result data may contain real database content, returned through `get_execution_result`
+(gated by `Capability.ExecutionResultInspection`, granted only under `ApprovedChanges`) exactly
+like returned object definitions are already flagged elsewhere in this document as potentially
+proprietary — the same case-by-case sensitivity judgment applies. `SanitizedError` on an
+`ExecutionRecord` is built the same way every other sanitized SQL error in this project is (a
+category/number/state shape, never the raw exception message or connection string).
+
+## Auditability for execution
+
+Every execution-lifecycle transition appends a `ChangeAuditEvent` to the same proposal audit
+log used throughout this project: `ExecutionClaimed` (includes the operator identity),
+`ExecutionStarted`, `ExecutionCompleted`/`ExecutionFailed`/`ExecutionOutcomeUnknown` (includes
+batch count and any sanitized error), and `ExecutionManuallyResolved` (includes the resolution
+and the human's investigation note). None of these ever contain credentials, connection
+strings, or unrestricted result data — only the same category of safe, structured detail every
+other audit event in this project already carries. Proposal approval, execution claim,
+execution completion, and manual resolution are each their own distinct event type — never
+conflated into one generic "something happened" entry.
+
+**Never claim a database change was executed or verified unless supported by actual evidence
+from this workflow.** `Succeeded` reflects that every batch completed without a SQL Server
+error and without an unrecoverable connection interruption — it does NOT mean the change had
+the intended effect; `VerificationInstructions` on the proposal is human-authored guidance for
+confirming that separately, never run automatically by anything in this project.
+
+## SQL execution testing boundary
+
+This phase's automated test suite covers the security-critical orchestration logic — claiming,
+duplicate-claim prevention, authorization re-verification, the full state machine, manual
+resolution, and audit trail — entirely through `FileChangeProposalStore`'s
+`IExecutionLifecycleRecorder` implementation, fed synthetic `BatchExecutionResult` values
+directly, with no real SQL Server involved. `SqlBatchSplitter` (pure text processing) is also
+directly unit tested. **`SqlScriptExecutor`'s actual ADO.NET interaction — opening a real
+`SqlConnection` and running real batches against a real SQL Server — is NOT covered by this
+project's automated test suite**, consistent with this repository's standing constraint that no
+live SQL Server exists in CI or local development (see `CLAUDE.md`). Validating that path
+requires a real, disposable, non-company SQL Server instance and is a manual/future integration
+testing task, not something claimed as verified here.
 
 ## Configurable TLS settings — secure by default, explicit to change
 
@@ -589,10 +701,17 @@ API) — this server does not make that decision for you.
 - Automatically downgrade encryption or certificate validation for any environment, under any
   circumstance (including a failed connection) — `Encrypt`/`TrustServerCertificate` are read
   exactly as configured and nothing retries with weaker settings.
-- Execute, approve, reject, or deploy a change proposal through any MCP tool, under any
+- Execute, claim, approve, reject, or deploy a change proposal through any MCP tool, under any
   permission policy — `create_change_proposal` and the other `ApprovedChanges`-gated tools
   (see "General SQL script proposal model" above) only prepare and track a proposal's text and
-  lifecycle status; recording a decision requires a human running the separate
-  `SqlServer.Mcp.Approval` executable directly, and even then no execution occurs.
-- Treat an MCP tool argument that claims a human approved something as actual proof of
-  approval.
+  lifecycle status, and `get_execution_result` only reads an execution's outcome after the
+  fact. Recording an approval decision requires a human running `SqlServer.Mcp.Approval`
+  directly; actually running an approved script requires a DIFFERENT human (or the same one,
+  per your organization's own policy) running `SqlServer.Mcp.Execution` directly, with its own
+  separately provisioned credential — see "Execution authorization boundary" above. Approval
+  alone never triggers execution, automatically or otherwise.
+- Treat an MCP tool argument that claims a human approved or executed something as actual proof
+  of either.
+- Automatically retry a potentially destructive operation, or automatically reclassify an
+  `ExecutionOutcomeUnknown` result as success or failure — both always require a human's direct
+  investigation of the target database, recorded explicitly.

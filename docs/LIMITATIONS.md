@@ -127,19 +127,22 @@ capability is still only an authorization decision, never an execution guarantee
 convenience that skips human review:
 
 - The set of MCP tools callable under `ApprovedChanges` is strictly larger than under
-  `Strict`/`MetadataOnly` (the seven `*_change_proposal*` tools), but none of them — under any
-  policy — can execute SQL, approve, reject, or deploy anything. `ToolInventoryTests` asserts
-  this both by exact tool-name enumeration and by forbidden-fragment matching
-  (`approve`, `reject`, `deploy`, `handoff`, `execute`).
-- A failed permission inspection, or `Strict`/`MetadataOnly`, blocks every change-proposal tool
-  identically to how it blocks metadata tools — `ChangePreparation` is never granted as a
-  side-effect of some other check succeeding; it is checked explicitly via
-  `IPermissionGate.EnsureCapabilityAsync` on every call.
-- The approval/rejection/handoff decision is architecturally unreachable from any MCP tool — see
-  `docs/SECURITY.md` "Approval workflow and the approver-impersonation boundary." This is a
-  structural property (a separate interface, never registered in the MCP host's DI container,
-  consumed only by a separate executable), not a convention that a future tool could
-  accidentally violate without failing `NoToolTypeClass_DependsOnTheApprovalRecorder`.
+  `Strict`/`MetadataOnly` (the seven `*_change_proposal*` tools plus `get_execution_result`),
+  but none of them — under any policy — can execute SQL, claim, approve, reject, or deploy
+  anything. `ToolInventoryTests` asserts this both by exact tool-name enumeration and by
+  forbidden-fragment matching (`approve`, `reject`, `deploy`, `handoff`, `execute`, `claim`).
+- A failed permission inspection, or `Strict`/`MetadataOnly`, blocks every change-proposal and
+  execution-result tool identically to how it blocks metadata tools — neither `ChangePreparation`
+  nor `ExecutionResultInspection` is ever granted as a side-effect of some other check
+  succeeding; both are checked explicitly via `IPermissionGate.EnsureCapabilityAsync` on every
+  call.
+- The approval/rejection/handoff decision, and separately the claim/start/complete/resolve an
+  execution, are both architecturally unreachable from any MCP tool — see `docs/SECURITY.md`
+  "Approval workflow and the approver-impersonation boundary" and "Execution authorization
+  boundary." Both are structural properties (separate interfaces, never registered in the MCP
+  host's DI container, consumed only by separate executables), not a convention that a future
+  tool could accidentally violate without failing `NoToolTypeClass_DependsOnTheApprovalRecorder`/
+  `NoToolTypeClass_DependsOnTheExecutionLifecycleRecorder`.
 
 ## Change-proposal lifecycle and persistence
 
@@ -209,3 +212,54 @@ convenience that skips human review:
   design, to stay safe to return directly to an MCP caller, but it means a human investigating
   WHY a specific proposal was omitted still needs to query that one proposal directly
   (`get_change_proposal`) to get the full, typed exception.
+
+## Authorized SQL script execution (`SqlServer.Mcp.Execution`)
+
+- **No real SQL Server integration testing.** As documented in `docs/SECURITY.md` "SQL
+  execution testing boundary," `SqlScriptExecutor`'s actual ADO.NET interaction is not covered
+  by this project's automated test suite — only the orchestration logic around it (claiming,
+  state transitions, audit) and the pure `SqlBatchSplitter` text-processing logic are. This is
+  consistent with this repository's standing constraint that no live SQL Server exists in CI or
+  local development, but it means the real connection-open/batch-execution path has only been
+  verified by direct code review, not by an automated regression test, at the time of this
+  writing.
+- **`GO` repeat-count batches (`GO 3`) are not supported.** `SqlBatchSplitter` only recognizes a
+  bare `GO` line as a separator; the sqlcmd repeat-count form is passed through as literal SQL
+  text, which SQL Server then rejects as a syntax error. A script relying on this feature will
+  fail loudly, not silently run the wrong number of times.
+- **No automatic transaction wrapping, ever.** `SqlScriptExecutor` never wraps a script or any
+  batch of it in a transaction the script didn't itself request. A multi-batch script that fails
+  partway through leaves exactly whatever effects the already-completed batches had — there is
+  no automatic rollback of earlier, already-committed batches. A script's own
+  `BEGIN TRAN`/`COMMIT`/`ROLLBACK` statements are the only transactional behavior this project
+  ever provides, and only if the script's author included them.
+- **`ExecutionOutcomeUnknown` requires a human, every time.** A cancelled, timed-out, or
+  connection-interrupted execution is never automatically reclassified as succeeded or failed —
+  resolving it requires a human directly querying the target database and recording what they
+  found via `SqlServer.Mcp.Execution`'s manual-resolution option. There is no heuristic in this
+  project (e.g. "if rows exist matching the expected state, assume success") that infers an
+  outcome on a human's behalf.
+- **Result data limits are coarse, not per-column or per-type aware.** `MaxExecutionResultSets`/
+  `MaxExecutionResultRows`/`MaxExecutionCellLength` apply uniformly regardless of what a column
+  actually contains — a single oversized binary/text column is truncated exactly like any other
+  cell, which may occasionally cut a value at an unhelpful boundary (e.g. mid-multi-byte
+  character in the rendered string). `ResultDataTruncated` on the affected batch always reports
+  when this happened; it is never silent.
+- **Only the first result set per batch is sampled with actual row data.** Subsequent result
+  sets within the same batch are still fully consumed (so later batches and the final
+  `RowsAffected` count remain accurate) but their row contents are not captured — only
+  `ResultSetCount` reflects that they existed.
+- **The database-target validation is a name match, not a connection-level guarantee.**
+  `SqlServer.Mcp.Execution` refuses to execute when a proposal's declared `DatabaseName` string
+  does not match the environment's configured `DatabaseName`, but this is a textual comparison
+  against configuration, not a live check against what the opened connection actually reports —
+  consistent with how this project has never treated `ApplicationIntent=ReadOnly` or similar
+  connection-string hints as enforced guarantees either (see "Defense in depth" in
+  `docs/SECURITY.md`). The primary boundary remains database-level permissions and the registry
+  allowlist, not this name comparison alone.
+- **Execution authorization relies on credential separation your organization must actually
+  provision correctly.** `EnvironmentRegistry` enforces that `ExecutionCredentialKey` differs
+  from `CredentialKey` when both are configured, but it cannot verify that the underlying SQL
+  login behind `ExecutionCredentialKey` is actually scoped to appropriate, reviewed permissions
+  — that review is a DBA responsibility this project cannot automate or verify, exactly like
+  `scripts/dba-setup-template.sql` already requires for the metadata-only principal.

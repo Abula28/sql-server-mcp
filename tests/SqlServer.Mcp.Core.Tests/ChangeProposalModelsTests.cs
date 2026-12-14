@@ -51,13 +51,30 @@ public class ProposalTransitionsTests
     [InlineData(ProposalStatus.PendingApproval, ProposalStatus.Draft, false)]
     [InlineData(ProposalStatus.Approved, ProposalStatus.HandedOff, true)]
     [InlineData(ProposalStatus.Approved, ProposalStatus.Expired, true)]
+    [InlineData(ProposalStatus.Approved, ProposalStatus.ExecutionPending, true)]
     [InlineData(ProposalStatus.Approved, ProposalStatus.Rejected, false)]
     [InlineData(ProposalStatus.Approved, ProposalStatus.Cancelled, false)]
+    [InlineData(ProposalStatus.Approved, ProposalStatus.Executing, false)]
+    [InlineData(ProposalStatus.ExecutionPending, ProposalStatus.Executing, true)]
+    [InlineData(ProposalStatus.ExecutionPending, ProposalStatus.ExecutionOutcomeUnknown, true)]
+    [InlineData(ProposalStatus.ExecutionPending, ProposalStatus.Expired, false)]
+    [InlineData(ProposalStatus.ExecutionPending, ProposalStatus.Succeeded, false)]
+    [InlineData(ProposalStatus.ExecutionPending, ProposalStatus.Failed, false)]
+    [InlineData(ProposalStatus.ExecutionPending, ProposalStatus.Cancelled, false)]
+    [InlineData(ProposalStatus.Executing, ProposalStatus.Succeeded, true)]
+    [InlineData(ProposalStatus.Executing, ProposalStatus.Failed, true)]
+    [InlineData(ProposalStatus.Executing, ProposalStatus.ExecutionOutcomeUnknown, true)]
+    [InlineData(ProposalStatus.Executing, ProposalStatus.Expired, false)]
+    [InlineData(ProposalStatus.Executing, ProposalStatus.Cancelled, false)]
     [InlineData(ProposalStatus.Rejected, ProposalStatus.Approved, false)]
     [InlineData(ProposalStatus.Rejected, ProposalStatus.PendingApproval, false)]
     [InlineData(ProposalStatus.Expired, ProposalStatus.Approved, false)]
     [InlineData(ProposalStatus.Cancelled, ProposalStatus.PendingReview, false)]
     [InlineData(ProposalStatus.HandedOff, ProposalStatus.Approved, false)]
+    [InlineData(ProposalStatus.Succeeded, ProposalStatus.Failed, false)]
+    [InlineData(ProposalStatus.Failed, ProposalStatus.Succeeded, false)]
+    [InlineData(ProposalStatus.ExecutionOutcomeUnknown, ProposalStatus.Succeeded, false)]
+    [InlineData(ProposalStatus.ExecutionOutcomeUnknown, ProposalStatus.Failed, false)]
     public void IsAllowed_MatchesTheDocumentedStateMachine(ProposalStatus from, ProposalStatus to, bool expected)
     {
         Assert.Equal(expected, ProposalTransitions.IsAllowed(from, to));
@@ -68,6 +85,9 @@ public class ProposalTransitionsTests
     [InlineData(ProposalStatus.Expired)]
     [InlineData(ProposalStatus.Cancelled)]
     [InlineData(ProposalStatus.HandedOff)]
+    [InlineData(ProposalStatus.Succeeded)]
+    [InlineData(ProposalStatus.Failed)]
+    [InlineData(ProposalStatus.ExecutionOutcomeUnknown)]
     public void TerminalStatuses_NeverAllowAnyOutgoingTransition(ProposalStatus terminal)
     {
         foreach (var candidate in Enum.GetValues<ProposalStatus>())
@@ -91,6 +111,30 @@ public class ProposalTransitionsTests
     [Fact]
     public void EnsureAllowed_DoesNotThrow_ForALegalTransition()
         => ProposalTransitions.EnsureAllowed(Guid.NewGuid(), ProposalStatus.Draft, ProposalStatus.PendingReview);
+
+    /// <summary>
+    /// ExecutionPending and Executing are the deliberate exception to "every non-terminal
+    /// status can expire" — see the class-level documentation on ProposalTransitions. Generic
+    /// time-based expiry would misrepresent an in-flight or already-claimed execution as
+    /// "nothing was ever acted upon."
+    /// </summary>
+    [Theory]
+    [InlineData(ProposalStatus.ExecutionPending)]
+    [InlineData(ProposalStatus.Executing)]
+    public void ExecutionInFlightStatuses_NeverAllowAutomaticExpiry(ProposalStatus status)
+    {
+        Assert.False(ProposalTransitions.IsAllowed(status, ProposalStatus.Expired));
+    }
+
+    [Theory]
+    [InlineData(ProposalStatus.Draft)]
+    [InlineData(ProposalStatus.PendingReview)]
+    [InlineData(ProposalStatus.PendingApproval)]
+    [InlineData(ProposalStatus.Approved)]
+    public void EveryOtherNonTerminalStatus_StillAllowsExpiry(ProposalStatus status)
+    {
+        Assert.True(ProposalTransitions.IsAllowed(status, ProposalStatus.Expired));
+    }
 }
 
 public class ScriptProposalTests
