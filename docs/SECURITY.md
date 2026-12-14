@@ -590,6 +590,18 @@ proprietary — the same case-by-case sensitivity judgment applies. `SanitizedEr
 `ExecutionRecord` is built the same way every other sanitized SQL error in this project is (a
 category/number/state shape, never the raw exception message or connection string).
 
+**Connection failures after claiming fail closed to a recorded outcome, never a crash.** Once
+`SqlServer.Mcp.Execution` claims a proposal and records it `Executing`, that status deliberately
+cannot expire (see "Change proposal lifecycle" below) — the only way out is a recorded outcome
+or a human's manual resolution. If opening the connection with the dedicated execution
+credential itself fails (unreachable server, authentication failure, timeout) before any script
+content ever ran, `Program.cs`'s `ExecuteAsync` catches that failure and records the proposal
+`Failed` with a sanitized message, rather than letting the exception escape and crash the
+utility with the proposal stuck in `Executing` indefinitely. This is a confident `Failed`, not
+`Unknown` — unlike an interruption *during* execution (where `SqlScriptExecutor` correctly
+classifies ambiguity as `Unknown`, since some statement might already be in flight), a
+connection that never opens means nothing in the script could possibly have run.
+
 ## Auditability for execution
 
 Every execution-lifecycle transition appends a `ChangeAuditEvent` to the same proposal audit

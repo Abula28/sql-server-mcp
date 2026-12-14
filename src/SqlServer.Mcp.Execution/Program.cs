@@ -313,38 +313,61 @@ static async Task ExecuteAsync(
 
     using var durationLimit = new CancellationTokenSource(TimeSpan.FromSeconds(serverOptions.MaxExecutionDurationSeconds));
 
-    Console.WriteLine("Connecting with the dedicated execution credential...");
-    await using var connection = await connectionFactory.OpenAsync(profile, serverOptions.ConnectTimeoutSeconds, durationLimit.Token);
-
-    // The configuration-level checks above (registry lookup, DatabaseName string comparison)
-    // happen BEFORE any connection exists — they can only ever be as accurate as this
-    // utility's own appsettings.json. Re-verify against what the connection the server actually
-    // opened reports, immediately after opening it and before any script content runs. This
-    // catches configuration/server drift the name-only check cannot see (e.g. the execution
-    // login's own default database differs from InitialCatalog, a connection redirect, or a
-    // stale registry entry) — it does NOT, and cannot, catch a script that reaches into a
-    // different database via a three-part name or a linked server once it is already running;
-    // see docs/LIMITATIONS.md "Database target validation is application-level only" for that
-    // residual risk, which only SQL Server's own permission grants on the execution login can
-    // actually close.
-    var liveDatabaseName = await GetLiveDatabaseNameAsync(connection, durationLimit.Token);
-    if (!string.Equals(liveDatabaseName, profile.DatabaseName, StringComparison.OrdinalIgnoreCase))
+    // From this point on, the proposal is already claimed and in status 'Executing' — that
+    // state deliberately cannot expire (see ProposalTransitions), so any exception that escapes
+    // this method uncaught would otherwise crash the whole utility and leave the proposal stuck,
+    // recoverable only via option 4's manual resolution. A connection that never successfully
+    // opens means, with certainty, that zero statements ever ran — unlike an interruption DURING
+    // execution (which SqlScriptExecutor itself correctly classifies as Unknown), there is no
+    // ambiguity here, so this is recorded as a confident Failed rather than left to crash or to
+    // require a human to guess.
+    SqlConnection connection;
+    try
     {
-        var mismatchError = $"Live connection reported database '{liveDatabaseName}', but environment '{environment}' is configured to point at '{profile.DatabaseName}'. Execution aborted before any script content ran.";
-        Console.WriteLine($"REFUSING TO EXECUTE: {mismatchError}");
-        var abortedProposal = await store.RecordExecutionOutcomeAsync(id.Value, environment.Value, ExecutionOutcome.Failed, [], mismatchError, CancellationToken.None);
+        Console.WriteLine("Connecting with the dedicated execution credential...");
+        connection = await connectionFactory.OpenAsync(profile, serverOptions.ConnectTimeoutSeconds, durationLimit.Token);
+    }
+    catch (Exception ex) when (ex is SqlException or InvalidOperationException or IOException or OperationCanceledException or TimeoutException)
+    {
+        var connectError = "Failed to open a connection with the dedicated execution credential before any script content could run.";
+        Console.WriteLine($"REFUSING TO EXECUTE: {connectError} ({ex.GetType().Name})");
+        var abortedProposal = await store.RecordExecutionOutcomeAsync(id.Value, environment.Value, ExecutionOutcome.Failed, [], connectError, CancellationToken.None);
         Console.WriteLine($"Proposal status is now '{abortedProposal.Status}'.");
         return;
     }
 
-    Console.WriteLine("Executing...");
-    var run = await scriptExecutor.ExecuteAsync(connection, claimed.Script, limits, durationLimit.Token);
-
-    var updated = await store.RecordExecutionOutcomeAsync(id.Value, environment.Value, run.Outcome, run.BatchResults, run.SanitizedError, CancellationToken.None);
-    Console.WriteLine($"Execution finished. Outcome: {run.Outcome}. Proposal status is now '{updated.Status}'.");
-    if (run.Outcome == ExecutionOutcome.Unknown)
+    await using (connection)
     {
-        Console.WriteLine("The outcome is UNKNOWN — verify directly against the target database and use option 4 to record what you find.");
+        // The configuration-level checks above (registry lookup, DatabaseName string comparison)
+        // happen BEFORE any connection exists — they can only ever be as accurate as this
+        // utility's own appsettings.json. Re-verify against what the connection the server
+        // actually opened reports, immediately after opening it and before any script content
+        // runs. This catches configuration/server drift the name-only check cannot see (e.g. the
+        // execution login's own default database differs from InitialCatalog, a connection
+        // redirect, or a stale registry entry) — it does NOT, and cannot, catch a script that
+        // reaches into a different database via a three-part name or a linked server once it is
+        // already running; see docs/LIMITATIONS.md "Database target validation is
+        // application-level only" for that residual risk, which only SQL Server's own permission
+        // grants on the execution login can actually close.
+        var liveDatabaseName = await GetLiveDatabaseNameAsync(connection, durationLimit.Token);
+        if (!string.Equals(liveDatabaseName, profile.DatabaseName, StringComparison.OrdinalIgnoreCase))
+        {
+            var mismatchError = $"Live connection reported database '{liveDatabaseName}', but environment '{environment}' is configured to point at '{profile.DatabaseName}'. Execution aborted before any script content ran.";
+            Console.WriteLine($"REFUSING TO EXECUTE: {mismatchError}");
+            var abortedProposal = await store.RecordExecutionOutcomeAsync(id.Value, environment.Value, ExecutionOutcome.Failed, [], mismatchError, CancellationToken.None);
+            Console.WriteLine($"Proposal status is now '{abortedProposal.Status}'.");
+            return;
+        }
+
+        Console.WriteLine("Executing...");
+        var run = await scriptExecutor.ExecuteAsync(connection, claimed.Script, limits, durationLimit.Token);
+
+        var updated = await store.RecordExecutionOutcomeAsync(id.Value, environment.Value, run.Outcome, run.BatchResults, run.SanitizedError, CancellationToken.None);
+        Console.WriteLine($"Execution finished. Outcome: {run.Outcome}. Proposal status is now '{updated.Status}'.");
+        if (run.Outcome == ExecutionOutcome.Unknown)
+        {
+            Console.WriteLine("The outcome is UNKNOWN — verify directly against the target database and use option 4 to record what you find.");
+        }
     }
 }
 
