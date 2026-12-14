@@ -88,12 +88,19 @@ This file governs any AI agent (Claude Code or otherwise) working **inside this 
     metadata path's `CredentialKey`, and never add an Integrated Authentication fallback for
     execution.** `EnvironmentRegistry` must keep refusing to start
     (`ExecutionCredentialNotIndependentException`) if `ExecutionCredentialKey` ever equals
-    `CredentialKey` for the same environment, and `ExecutionConnectionFactory` must keep
-    refusing to open a connection (`ExecutionCredentialNotConfiguredException`) if
-    `ExecutionCredentialKey` is unset or unprovisioned. Do not add a code path that makes either
-    check optional, configurable away, or bypassable — see `docs/SECURITY.md` "Execution
-    authorization boundary" for why this is this project's primary defense for execution, not
-    just a convenience check.
+    `CredentialKey` for the same environment (a key-NAME comparison only), and
+    `ExecutionConnectionFactory` must keep refusing to open a connection
+    (`ExecutionCredentialNotConfiguredException`) if `ExecutionCredentialKey` is unset or
+    unprovisioned, and must keep refusing (`ExecutionCredentialPrincipalNotIndependentException`)
+    if the execution and metadata credentials resolve to the same SQL login username even under
+    two different key names. Do not add a code path that makes any of these checks optional,
+    configurable away, or bypassable. None of these checks can prove the two SQL logins are
+    scoped to meaningfully different permissions in SQL Server itself, nor that the two
+    processes run under different Windows accounts (Windows Credential Manager is scoped per
+    Windows user, not per application) — those are DBA/deployment prerequisites this project
+    documents but cannot enforce in code. See `docs/SECURITY.md` "Execution authorization
+    boundary" for why this is this project's primary defense for execution, not just a
+    convenience check, and for exactly what it does and does not prove.
 17. **Never describe `SqlServer.Mcp.Execution` as authenticating or authorizing an operator's
     identity — it does not, for the identical reason `SqlServer.Mcp.Approval` does not (rule
     14).** Process separation plus credential separation prove "an independent human, with

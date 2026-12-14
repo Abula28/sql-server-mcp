@@ -1,3 +1,4 @@
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
 using SqlServer.Mcp.Core;
@@ -315,6 +316,27 @@ static async Task ExecuteAsync(
     Console.WriteLine("Connecting with the dedicated execution credential...");
     await using var connection = await connectionFactory.OpenAsync(profile, serverOptions.ConnectTimeoutSeconds, durationLimit.Token);
 
+    // The configuration-level checks above (registry lookup, DatabaseName string comparison)
+    // happen BEFORE any connection exists — they can only ever be as accurate as this
+    // utility's own appsettings.json. Re-verify against what the connection the server actually
+    // opened reports, immediately after opening it and before any script content runs. This
+    // catches configuration/server drift the name-only check cannot see (e.g. the execution
+    // login's own default database differs from InitialCatalog, a connection redirect, or a
+    // stale registry entry) — it does NOT, and cannot, catch a script that reaches into a
+    // different database via a three-part name or a linked server once it is already running;
+    // see docs/LIMITATIONS.md "Database target validation is application-level only" for that
+    // residual risk, which only SQL Server's own permission grants on the execution login can
+    // actually close.
+    var liveDatabaseName = await GetLiveDatabaseNameAsync(connection, durationLimit.Token);
+    if (!string.Equals(liveDatabaseName, profile.DatabaseName, StringComparison.OrdinalIgnoreCase))
+    {
+        var mismatchError = $"Live connection reported database '{liveDatabaseName}', but environment '{environment}' is configured to point at '{profile.DatabaseName}'. Execution aborted before any script content ran.";
+        Console.WriteLine($"REFUSING TO EXECUTE: {mismatchError}");
+        var abortedProposal = await store.RecordExecutionOutcomeAsync(id.Value, environment.Value, ExecutionOutcome.Failed, [], mismatchError, CancellationToken.None);
+        Console.WriteLine($"Proposal status is now '{abortedProposal.Status}'.");
+        return;
+    }
+
     Console.WriteLine("Executing...");
     var run = await scriptExecutor.ExecuteAsync(connection, claimed.Script, limits, durationLimit.Token);
 
@@ -374,3 +396,11 @@ static async Task ResolveAsync(FileChangeProposalStore store)
 }
 
 static string Truncate(string s) => s.Length <= 60 ? s : s[..57] + "...";
+
+static async Task<string?> GetLiveDatabaseNameAsync(SqlConnection connection, CancellationToken cancellationToken)
+{
+    await using var command = connection.CreateCommand();
+    command.CommandText = "SELECT DB_NAME();";
+    var result = await command.ExecuteScalarAsync(cancellationToken);
+    return result as string;
+}

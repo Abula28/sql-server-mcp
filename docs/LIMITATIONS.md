@@ -249,17 +249,44 @@ convenience that skips human review:
   sets within the same batch are still fully consumed (so later batches and the final
   `RowsAffected` count remain accurate) but their row contents are not captured — only
   `ResultSetCount` reflects that they existed.
-- **The database-target validation is a name match, not a connection-level guarantee.**
-  `SqlServer.Mcp.Execution` refuses to execute when a proposal's declared `DatabaseName` string
-  does not match the environment's configured `DatabaseName`, but this is a textual comparison
-  against configuration, not a live check against what the opened connection actually reports —
-  consistent with how this project has never treated `ApplicationIntent=ReadOnly` or similar
-  connection-string hints as enforced guarantees either (see "Defense in depth" in
-  `docs/SECURITY.md`). The primary boundary remains database-level permissions and the registry
-  allowlist, not this name comparison alone.
+- **Database target validation is application-level only.** `SqlServer.Mcp.Execution` checks,
+  before claiming anything, that a proposal's declared `DatabaseName` string matches the
+  environment's configured `DatabaseName`; after opening the connection it additionally runs
+  `SELECT DB_NAME()` and refuses to execute (recording the claimed proposal `Failed`, with
+  nothing from the script run) if the live connection reports a different database than
+  configured. Both checks only ever compare database NAMES this application already trusts
+  (proposal content and its own configuration) against what SQL Server itself reports for the
+  *current connection* — neither check, nor anything else in this project, inspects or restricts
+  what the script itself does once it is running. **A script executed against the correct
+  `InitialCatalog` can still read or write a different database** via a three-part name
+  (`OtherDb.dbo.Table`), `OPENQUERY`/`OPENROWSET`, or a linked server, and can still reach other
+  servers entirely via a linked server definition that already exists on the target instance —
+  none of that is observable or preventable from the client side these checks run on. **The only
+  real boundary against either is SQL Server's own permission grants on the execution login**
+  (scoped by a DBA via `scripts/dba-execution-setup-template.sql` — e.g. not granting
+  cross-database ownership chaining, `ALTER ANY LINKED SERVER`, or access to linked server
+  definitions the login shouldn't use) — this project's own name/live-connection checks are a
+  useful early refusal for configuration drift and proposer mistakes, never a substitute for
+  database-enforced permissions, and must never be described as providing isolation by
+  themselves.
 - **Execution authorization relies on credential separation your organization must actually
   provision correctly.** `EnvironmentRegistry` enforces that `ExecutionCredentialKey` differs
-  from `CredentialKey` when both are configured, but it cannot verify that the underlying SQL
-  login behind `ExecutionCredentialKey` is actually scoped to appropriate, reviewed permissions
-  — that review is a DBA responsibility this project cannot automate or verify, exactly like
+  from `CredentialKey` (a key-NAME comparison) when both are configured, and
+  `ExecutionConnectionFactory` additionally re-verifies that the two keys resolve to different
+  SQL login USERNAMES immediately before every connection — but only when the metadata path
+  itself uses a SQL login; there is nothing to compare against when the metadata path uses
+  Windows Integrated Authentication instead. Neither check, nor anything else in this project,
+  can verify that the underlying SQL login behind `ExecutionCredentialKey` is actually scoped to
+  appropriate, reviewed permissions, or that it differs in practice from the metadata login's
+  permissions even when the two login NAMES differ — that review is a DBA responsibility this
+  project cannot automate or verify, exactly like
   `scripts/dba-setup-template.sql` already requires for the metadata-only principal.
+- **Credential separation only means something if the two processes run under different
+  Windows accounts.** Windows Credential Manager scopes every entry to the Windows account that
+  wrote it, not to a specific application — the key name (`SqlServer.Mcp:<key>`) is just a
+  label within that account's own store. If the MCP server and `SqlServer.Mcp.Execution` run
+  under the same Windows account, that account can read both credentials regardless of key
+  names or resolved usernames, which makes the checks above necessary but not sufficient.
+  Provisioning the execution credential under a Windows account genuinely distinct from the one
+  running the MCP host is a deployment decision this project cannot make or enforce for you —
+  see `docs/SECURITY.md` "Execution authorization boundary" for the full discussion.
