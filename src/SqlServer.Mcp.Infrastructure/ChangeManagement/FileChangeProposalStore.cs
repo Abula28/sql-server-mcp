@@ -54,7 +54,15 @@ namespace SqlServer.Mcp.Infrastructure.ChangeManagement;
 /// <see cref="ProposalListResult.Proposals"/> but explicitly accounted for in
 /// <see cref="ProposalListResult.OmittedCount"/>/<see cref="ProposalListResult.OmittedReasons"/>.
 /// </summary>
-public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeApprovalRecorder
+/// <summary>
+/// Also implements <see cref="IExecutionLifecycleRecorder"/> (claim/start/complete/resolve an
+/// execution — registered only for the separate execution utility, never for the MCP host, for
+/// the same reason <see cref="IChangeApprovalRecorder"/> is kept out of it) and
+/// <see cref="IExecutionResultReader"/> (read-only execution status/result — this one IS safe
+/// for MCP tools, gated by <c>Capability.ExecutionResultInspection</c>). See
+/// `docs/SECURITY.md` "Execution authorization boundary".
+/// </summary>
+public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeApprovalRecorder, IExecutionLifecycleRecorder, IExecutionResultReader
 {
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
@@ -300,6 +308,124 @@ public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeA
             return newFile;
         }, cancellationToken);
 
+    public Task<ExecutionRecord?> GetExecutionResultAsync(SqlEnvironment environment, Guid proposalId, CancellationToken cancellationToken)
+        => WithProposalLockAsync(environment, proposalId, async () =>
+        {
+            var file = await LoadAsync(environment, proposalId, cancellationToken).ConfigureAwait(false);
+            return file.Execution;
+        }, cancellationToken);
+
+    public Task<ScriptProposal> ClaimForExecutionAsync(
+        Guid proposalId,
+        SqlEnvironment confirmedEnvironment,
+        string confirmedScriptChecksumHex,
+        string operatorIdentity,
+        CancellationToken cancellationToken)
+        => MutateAsync(confirmedEnvironment, proposalId, file =>
+        {
+            // Authorization is re-checked fresh, immediately before claiming — identical in
+            // spirit to RecordDecisionAsync's checksum/environment re-verification. A proposal
+            // whose status is not currently Approved (including one already claimed by a
+            // concurrent caller who won the lock race) fails via WithStatus below.
+            if (!string.Equals(file.Proposal.ScriptChecksumHex, confirmedScriptChecksumHex, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ProposalApprovalMismatchException(proposalId);
+            }
+
+            var updated = file.Proposal.WithStatus(ProposalStatus.ExecutionPending);
+            var evidence = $"Status=Approved confirmed; ScriptChecksum confirmed; Environment={confirmedEnvironment} confirmed — all re-verified fresh at claim time.";
+            var execution = new ExecutionRecord(
+                proposalId, confirmedEnvironment, file.Proposal.DatabaseName, confirmedScriptChecksumHex,
+                evidence, operatorIdentity, _timeProvider.GetUtcNow(),
+                StartedAtUtc: null, CompletedAtUtc: null, Outcome: null, BatchResults: [], SanitizedError: null,
+                ManuallyResolved: false, ManualResolutionNote: null);
+            var newFile = (file with { Proposal = updated }) with { Execution = execution };
+            Append(newFile, ChangeAuditEventType.ExecutionClaimed, $"Claimed for execution by '{operatorIdentity}'.");
+            return newFile;
+        }, cancellationToken);
+
+    public Task<ScriptProposal> RecordExecutionStartedAsync(Guid proposalId, SqlEnvironment environment, CancellationToken cancellationToken)
+        => MutateAsync(environment, proposalId, file =>
+        {
+            var updated = file.Proposal.WithStatus(ProposalStatus.Executing);
+            var execution = file.Execution ?? throw new ProposalIntegrityException(proposalId, "proposal is ExecutionPending but has no associated execution record.");
+            var newExecution = execution with { StartedAtUtc = _timeProvider.GetUtcNow() };
+            var newFile = (file with { Proposal = updated }) with { Execution = newExecution };
+            Append(newFile, ChangeAuditEventType.ExecutionStarted, "Execution started.");
+            return newFile;
+        }, cancellationToken);
+
+    public Task<ScriptProposal> RecordExecutionOutcomeAsync(
+        Guid proposalId,
+        SqlEnvironment environment,
+        ExecutionOutcome outcome,
+        IReadOnlyList<BatchExecutionResult> batchResults,
+        string? sanitizedError,
+        CancellationToken cancellationToken)
+        => MutateAsync(environment, proposalId, file =>
+        {
+            var newStatus = outcome switch
+            {
+                ExecutionOutcome.Succeeded => ProposalStatus.Succeeded,
+                ExecutionOutcome.Failed => ProposalStatus.Failed,
+                ExecutionOutcome.Unknown => ProposalStatus.ExecutionOutcomeUnknown,
+                _ => throw new ArgumentOutOfRangeException(nameof(outcome), outcome, null),
+            };
+            var updated = file.Proposal.WithStatus(newStatus);
+            var execution = file.Execution ?? throw new ProposalIntegrityException(proposalId, "proposal is Executing but has no associated execution record.");
+            var newExecution = execution with
+            {
+                CompletedAtUtc = _timeProvider.GetUtcNow(),
+                Outcome = outcome,
+                BatchResults = batchResults,
+                SanitizedError = sanitizedError,
+            };
+            var eventType = outcome switch
+            {
+                ExecutionOutcome.Succeeded => ChangeAuditEventType.ExecutionCompleted,
+                ExecutionOutcome.Failed => ChangeAuditEventType.ExecutionFailed,
+                _ => ChangeAuditEventType.ExecutionOutcomeUnknown,
+            };
+            var newFile = (file with { Proposal = updated }) with { Execution = newExecution };
+            Append(newFile, eventType, $"Execution outcome: {outcome}. {batchResults.Count} batch(es) attempted.{(sanitizedError is null ? string.Empty : $" {sanitizedError}")}");
+            return newFile;
+        }, cancellationToken);
+
+    public Task<ScriptProposal> RecordManualResolutionAsync(
+        Guid proposalId,
+        SqlEnvironment environment,
+        ExecutionManualResolutionAction resolution,
+        string note,
+        string operatorIdentity,
+        CancellationToken cancellationToken)
+        => MutateAsync(environment, proposalId, file =>
+        {
+            var (newStatus, outcome) = resolution switch
+            {
+                ExecutionManualResolutionAction.ConfirmedSucceeded => (ProposalStatus.Succeeded, ExecutionOutcome.Succeeded),
+                ExecutionManualResolutionAction.ConfirmedFailed => (ProposalStatus.Failed, ExecutionOutcome.Failed),
+                ExecutionManualResolutionAction.RemainsUnknown => (ProposalStatus.ExecutionOutcomeUnknown, ExecutionOutcome.Unknown),
+                _ => throw new ArgumentOutOfRangeException(nameof(resolution), resolution, null),
+            };
+
+            // Fails closed via ProposalTransitions: e.g. resolving a proposal that never left
+            // ExecutionPending (crashed before any SQL ran) as ConfirmedSucceeded/ConfirmedFailed
+            // is correctly rejected, since that transition was never defined as legal — only
+            // RemainsUnknown is reachable from ExecutionPending.
+            var updated = file.Proposal.WithStatus(newStatus);
+            var execution = file.Execution ?? throw new ProposalIntegrityException(proposalId, "no execution record exists to resolve.");
+            var newExecution = execution with
+            {
+                CompletedAtUtc = execution.CompletedAtUtc ?? _timeProvider.GetUtcNow(),
+                Outcome = outcome,
+                ManuallyResolved = true,
+                ManualResolutionNote = note,
+            };
+            var newFile = (file with { Proposal = updated }) with { Execution = newExecution };
+            Append(newFile, ChangeAuditEventType.ExecutionManuallyResolved, $"Manually resolved as '{resolution}' by '{operatorIdentity}': {note}");
+            return newFile;
+        }, cancellationToken);
+
     /// <summary>
     /// The one path every mutation goes through: acquire the proposal's exclusive lock, load
     /// its CURRENT on-disk state (never a stale, caller-supplied copy — and with expiry already
@@ -442,8 +568,11 @@ public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeA
             // cannot itself mutate) always observes either the fully-old or fully-new content,
             // never a torn write. Readers that CAN mutate always go through the same
             // per-proposal lock this write is already running under, so they never race this at
-            // all.
-            File.Move(tempPath, path, overwrite: true);
+            // all. A short retry absorbs a transient "file in use" (commonly antivirus
+            // real-time scanning briefly opening a just-created file) rather than failing the
+            // whole operation over a momentary OS-level hiccup unrelated to this store's own
+            // locking, which already prevents any genuine concurrent writer.
+            MoveWithTransientRetry(tempPath, path);
         }
         finally
         {
@@ -453,6 +582,32 @@ public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeA
             if (File.Exists(tempPath))
             {
                 File.Delete(tempPath);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A transient <see cref="IOException"/>/<see cref="UnauthorizedAccessException"/> on
+    /// <see cref="File.Move(string, string, bool)"/> — most commonly another process (antivirus
+    /// real-time scanning is the usual culprit) briefly holding the just-created temp file open
+    /// — is retried a few times with a short delay before giving up and letting the exception
+    /// propagate. This is unrelated to this store's own per-proposal lock, which already
+    /// guarantees no genuine concurrent writer exists; it exists purely to absorb an
+    /// uncooperative external process's momentary file handle.
+    /// </summary>
+    private static void MoveWithTransientRetry(string sourcePath, string destinationPath)
+    {
+        const int maxAttempts = 5;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            try
+            {
+                File.Move(sourcePath, destinationPath, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < maxAttempts)
+            {
+                Thread.Sleep(20 * attempt);
             }
         }
     }
@@ -515,5 +670,5 @@ public sealed class FileChangeProposalStore : IChangeProposalAuthoring, IChangeA
     /// against). It lets a human inspecting a proposal file directly see how many times it has
     /// changed.
     /// </summary>
-    private sealed record ProposalFile(ScriptProposal Proposal, List<ChangeAuditEvent> AuditLog, int Version = 1);
+    private sealed record ProposalFile(ScriptProposal Proposal, List<ChangeAuditEvent> AuditLog, int Version = 1, ExecutionRecord? Execution = null);
 }

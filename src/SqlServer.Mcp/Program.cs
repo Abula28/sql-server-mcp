@@ -69,6 +69,14 @@ builder.Services.AddSingleton<RequestThrottle>();
 builder.Services.AddSingleton<FileChangeProposalStore>();
 builder.Services.AddSingleton<IChangeProposalAuthoring>(sp => sp.GetRequiredService<FileChangeProposalStore>());
 
+// Same pattern, same reasoning, for execution: this host registers ONLY the read-only result
+// interface. IExecutionLifecycleRecorder (claim/start/complete/resolve an execution) is
+// deliberately never registered here — only the separate, human-operated execution utility
+// resolves it. The MCP server process therefore has no code path, no tool, and no
+// configuration flag that can claim a proposal or run SQL against it. See
+// NoToolTypeClass_DependsOnTheExecutionLifecycleRecorder for the regression test.
+builder.Services.AddSingleton<IExecutionResultReader>(sp => sp.GetRequiredService<FileChangeProposalStore>());
+
 builder.Services
     .AddMcpServer(options =>
     {
@@ -87,7 +95,8 @@ builder.Services
     .WithTools<TriggerTools>()
     .WithTools<DependencyTools>()
     .WithTools<ComparisonTools>()
-    .WithTools<ChangeProposalTools>();
+    .WithTools<ChangeProposalTools>()
+    .WithTools<ExecutionResultTools>();
 
 var app = builder.Build();
 await app.RunAsync();

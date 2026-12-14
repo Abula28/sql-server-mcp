@@ -47,6 +47,19 @@ public sealed class EnvironmentRegistry : IEnvironmentRegistry
                 throw new InvalidPermissionPolicyConfigurationException(key);
             }
 
+            // Fail closed: if both a metadata credential key and an execution credential key
+            // are configured for the same environment and they're identical, that defeats the
+            // entire point of requiring a SEPARATE execution credential — see
+            // EnvironmentProfile.ExecutionCredentialKey and docs/SECURITY.md "Execution
+            // authorization boundary". This is a security-relevant configuration error and
+            // must be loud, exactly like an invalid PermissionPolicy value.
+            if (!string.IsNullOrWhiteSpace(config.ExecutionCredentialKey)
+                && !string.IsNullOrWhiteSpace(config.CredentialKey)
+                && string.Equals(config.ExecutionCredentialKey.Trim(), config.CredentialKey.Trim(), StringComparison.Ordinal))
+            {
+                throw new ExecutionCredentialNotIndependentException(key);
+            }
+
             _profiles[environment] = new EnvironmentProfile(
                 environment,
                 config.ServerName.Trim(),
@@ -56,7 +69,8 @@ public sealed class EnvironmentRegistry : IEnvironmentRegistry
                 config.Encrypt,
                 config.TrustServerCertificate,
                 string.IsNullOrWhiteSpace(config.HostNameInCertificate) ? null : config.HostNameInCertificate.Trim(),
-                permissionPolicy);
+                permissionPolicy,
+                string.IsNullOrWhiteSpace(config.ExecutionCredentialKey) ? null : config.ExecutionCredentialKey.Trim());
         }
     }
 

@@ -5,6 +5,7 @@
     <Project Path="src/SqlServer.Mcp/SqlServer.Mcp.csproj" />
     <Project Path="src/SqlServer.Mcp.Setup/SqlServer.Mcp.Setup.csproj" />
     <Project Path="src/SqlServer.Mcp.Approval/SqlServer.Mcp.Approval.csproj" />
+    <Project Path="src/SqlServer.Mcp.Execution/SqlServer.Mcp.Execution.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/SqlServer.Mcp.Core.Tests/SqlServer.Mcp.Core.Tests.csproj" />

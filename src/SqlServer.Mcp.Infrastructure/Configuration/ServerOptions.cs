@@ -67,6 +67,17 @@ public sealed class EnvironmentConfig
     /// or falling back to a default.
     /// </summary>
     public string PermissionPolicy { get; set; } = "Strict";
+
+    /// <summary>
+    /// Windows Credential Manager target name for the SEPARATE SQL credential the authorized
+    /// execution utility must use for this environment — never the same value as
+    /// <see cref="CredentialKey"/>, and only ever meaningful in that separate utility's own
+    /// `appsettings.json` (the MCP host's configuration should leave this unset; it has no use
+    /// for it and no code path reads it). See
+    /// <see cref="SqlServer.Mcp.Core.Security.EnvironmentProfile.ExecutionCredentialKey"/> and
+    /// `docs/SECURITY.md` "Execution authorization boundary".
+    /// </summary>
+    public string? ExecutionCredentialKey { get; set; }
 }
 
 public sealed class ServerRootOptions
@@ -108,4 +119,30 @@ public sealed class ServerRootOptions
     /// computed on read, never by a background job.
     /// </summary>
     public int ProposalExpiryHours { get; set; } = 168; // 7 days
+
+    /// <summary>
+    /// Maximum wall-clock duration (seconds) the authorized execution utility will allow a
+    /// single approved script to run before cancelling it. A cancellation this causes does
+    /// NOT mean the script's effects were rolled back — see
+    /// <see cref="SqlServer.Mcp.Core.ChangeManagement.ExecutionOutcome.Unknown"/>.
+    /// </summary>
+    public int MaxExecutionDurationSeconds { get; set; } = 300;
+
+    /// <summary>Per-batch command timeout (seconds), passed to <c>SqlCommand.CommandTimeout</c>
+    /// for each GO-separated batch during authorized execution.</summary>
+    public int ExecutionCommandTimeoutSeconds { get; set; } = 60;
+
+    /// <summary>Maximum number of result sets sampled per batch during authorized execution.
+    /// Additional result sets are still consumed (so later batches/affected-row counts remain
+    /// accurate) but their row data is not captured.</summary>
+    public int MaxExecutionResultSets { get; set; } = 5;
+
+    /// <summary>Maximum number of rows sampled per captured result set during authorized
+    /// execution. The actual row count returned by SQL Server is still reported; only the
+    /// SAMPLE of row data is bounded.</summary>
+    public int MaxExecutionResultRows { get; set; } = 50;
+
+    /// <summary>Maximum length (characters) any single captured cell value is truncated to
+    /// during authorized execution, to bound response size regardless of column content.</summary>
+    public int MaxExecutionCellLength { get; set; } = 2000;
 }
