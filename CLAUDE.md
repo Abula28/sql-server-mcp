@@ -31,11 +31,14 @@ This file governs any AI agent (Claude Code or otherwise) working **inside this 
    takes caller input exclusively as validated, parameterized arguments, and returns bounded,
    paginated results. Add a corresponding entry to `ToolInventoryTests.ExpectedToolNames` and
    to `ForbiddenNameFragments` review.
-8. **Run the full test suite (`dotnet test`) before considering any change complete.** There
-   is no live SQL Server in CI or local dev for this repo — tests use fakes/mocks and a real
-   (but disposable, uniquely-keyed) Windows Credential Manager entry. Do not claim a change
-   is "verified against a real database" unless you actually connected to a disposable test
-   instance and say so explicitly.
+8. **Run the full test suite (`dotnet test`) before considering any change complete.** Most of
+   this repo's tests use fakes/mocks and a real (but disposable, uniquely-keyed) Windows
+   Credential Manager entry, never a live SQL Server. The one exception is
+   `tests/SqlServer.Mcp.Execution.IntegrationTests`, which runs against a real, disposable SQL
+   Server started via Testcontainers — but ONLY if Docker is available; if it is not, every
+   test in that assembly reports Skipped, never a false Passed. Do not claim a change is
+   "verified against a real database" unless that assembly actually ran (not skipped) and you
+   say so explicitly, distinct from the rest of the suite passing.
 9. **Do not weaken `IErrorSanitizer`, `ISecretRedactor`, or `PermissionValidator`'s fail-closed
    behavior** to make a test pass or a feature more convenient. If a test is failing because
    validation correctly rejects bad input, fix the input, not the validation.
@@ -88,12 +91,19 @@ This file governs any AI agent (Claude Code or otherwise) working **inside this 
     metadata path's `CredentialKey`, and never add an Integrated Authentication fallback for
     execution.** `EnvironmentRegistry` must keep refusing to start
     (`ExecutionCredentialNotIndependentException`) if `ExecutionCredentialKey` ever equals
-    `CredentialKey` for the same environment, and `ExecutionConnectionFactory` must keep
-    refusing to open a connection (`ExecutionCredentialNotConfiguredException`) if
-    `ExecutionCredentialKey` is unset or unprovisioned. Do not add a code path that makes either
-    check optional, configurable away, or bypassable — see `docs/SECURITY.md` "Execution
-    authorization boundary" for why this is this project's primary defense for execution, not
-    just a convenience check.
+    `CredentialKey` for the same environment (a key-NAME comparison only), and
+    `ExecutionConnectionFactory` must keep refusing to open a connection
+    (`ExecutionCredentialNotConfiguredException`) if `ExecutionCredentialKey` is unset or
+    unprovisioned, and must keep refusing (`ExecutionCredentialPrincipalNotIndependentException`)
+    if the execution and metadata credentials resolve to the same SQL login username even under
+    two different key names. Do not add a code path that makes any of these checks optional,
+    configurable away, or bypassable. None of these checks can prove the two SQL logins are
+    scoped to meaningfully different permissions in SQL Server itself, nor that the two
+    processes run under different Windows accounts (Windows Credential Manager is scoped per
+    Windows user, not per application) — those are DBA/deployment prerequisites this project
+    documents but cannot enforce in code. See `docs/SECURITY.md` "Execution authorization
+    boundary" for why this is this project's primary defense for execution, not just a
+    convenience check, and for exactly what it does and does not prove.
 17. **Never describe `SqlServer.Mcp.Execution` as authenticating or authorizing an operator's
     identity — it does not, for the identical reason `SqlServer.Mcp.Approval` does not (rule
     14).** Process separation plus credential separation prove "an independent human, with

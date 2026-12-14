@@ -24,7 +24,7 @@ public class ExecutionResultToolsTests
     private static ExecutionRecord SampleExecution(Guid proposalId)
         => new(proposalId, SqlEnvironment.Dev, "AppDb", "deadbeef", "Status=Approved confirmed.", "op.erator",
             DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, ExecutionOutcome.Succeeded,
-            [new BatchExecutionResult(0, 1, 0, [], [], false, TimeSpan.FromMilliseconds(5), true)], null, false, null);
+            [new BatchExecutionResult(0, 1, 0, [], false, TimeSpan.FromMilliseconds(5), true)], null, false, null);
 
     [Fact]
     public async Task GetExecutionResult_CapabilityGranted_CallsReaderAndReturnsResult()

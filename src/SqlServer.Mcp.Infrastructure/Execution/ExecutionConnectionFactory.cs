@@ -45,6 +45,27 @@ public sealed class ExecutionConnectionFactory(WindowsCredentialStore store)
             throw new ExecutionCredentialNotConfiguredException(profile.Environment.ToString());
         }
 
+        // EnvironmentRegistry already refuses to register a profile whose ExecutionCredentialKey
+        // string equals its CredentialKey string — but two DIFFERENTLY NAMED keys can still have
+        // been provisioned (by mistake, or by copy-paste) with the identical SQL login underneath.
+        // That would defeat credential independence just as completely as reusing the same key
+        // name, so re-verify against the actual resolved principal, not just the configured key
+        // name, immediately before every connection attempt. This can only run when the metadata
+        // path itself uses a SQL login (profile.CredentialKey set) — when the metadata path uses
+        // Windows Integrated Authentication instead, there is no SQL login in Credential Manager
+        // to compare against, and this check cannot verify anything either way (see
+        // docs/SECURITY.md "Execution authorization boundary" for why that specific combination
+        // remains an unverified, documented assumption rather than something code can check).
+        if (!string.IsNullOrWhiteSpace(profile.CredentialKey))
+        {
+            var metadataCredential = store.TryRead(profile.CredentialKey);
+            if (metadataCredential is not null
+                && string.Equals(metadataCredential.Value.UserName, credential.Value.UserName, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ExecutionCredentialPrincipalNotIndependentException(profile.Environment.ToString());
+            }
+        }
+
         var builder = new SqlConnectionStringBuilder
         {
             DataSource = profile.ServerName,
@@ -86,3 +107,14 @@ public sealed class ExecutionConnectionFactory(WindowsCredentialStore store)
 /// </summary>
 public sealed class ExecutionCredentialNotConfiguredException(string environmentName)
     : Exception($"No independent execution credential is configured for environment '{environmentName}'. Run the Setup utility to provision one under a dedicated ExecutionCredentialKey, distinct from the metadata CredentialKey.");
+
+/// <summary>
+/// Raised when the execution credential and the metadata credential resolve to the SAME SQL
+/// login username, even though they are stored under two differently named Credential Manager
+/// keys. Distinct from <see cref="ExecutionCredentialNotIndependentException"/> (which rejects
+/// identical KEY NAMES at startup, in <see cref="EnvironmentRegistry"/>) — this check catches
+/// the case where an administrator provisioned two different keys with the same underlying
+/// login, which the key-name check alone cannot see. Fails closed: execution never proceeds.
+/// </summary>
+public sealed class ExecutionCredentialPrincipalNotIndependentException(string environmentName)
+    : Exception($"The execution credential for environment '{environmentName}' resolves to the same SQL login as the metadata credential. Provision a genuinely distinct SQL login for ExecutionCredentialKey — see docs/SECURITY.md 'Execution authorization boundary'.");

@@ -16,6 +16,7 @@ namespace SqlServer.Mcp.Infrastructure.Tests;
 public sealed class ExecutionConnectionFactoryTests : IDisposable
 {
     private readonly string _testKey = $"test-exec-{Guid.NewGuid():N}";
+    private readonly string _metadataKey = $"test-meta-{Guid.NewGuid():N}";
     private readonly WindowsCredentialStore _store = new();
     private readonly ExecutionConnectionFactory _factory;
 
@@ -26,6 +27,11 @@ public sealed class ExecutionConnectionFactoryTests : IDisposable
 
     private static EnvironmentProfile ProfileWithExecutionKey(string? executionCredentialKey)
         => new(SqlEnvironment.Dev, "synthetic-server", "synthetic-db", UseIntegratedAuth: true, CredentialKey: null,
+            Encrypt: true, TrustServerCertificate: false, HostNameInCertificate: null,
+            PermissionPolicy: PermissionPolicy.ApprovedChanges, ExecutionCredentialKey: executionCredentialKey);
+
+    private static EnvironmentProfile ProfileWithBothKeys(string metadataCredentialKey, string executionCredentialKey)
+        => new(SqlEnvironment.Dev, "synthetic-server", "synthetic-db", UseIntegratedAuth: false, CredentialKey: metadataCredentialKey,
             Encrypt: true, TrustServerCertificate: false, HostNameInCertificate: null,
             PermissionPolicy: PermissionPolicy.ApprovedChanges, ExecutionCredentialKey: executionCredentialKey);
 
@@ -62,5 +68,45 @@ public sealed class ExecutionConnectionFactoryTests : IDisposable
         Assert.Contains("Dev", ex.Message);
     }
 
-    public void Dispose() => _store.Delete(_testKey);
+    [Fact]
+    public async Task OpenAsync_ExecutionAndMetadataKeysResolveToSameSqlLogin_ThrowsExecutionCredentialPrincipalNotIndependentException()
+    {
+        // Two DIFFERENTLY NAMED keys, but provisioned (e.g. by administrator mistake or
+        // copy-paste) with the identical synthetic SQL login underneath. EnvironmentRegistry's
+        // startup check only compares key NAMES and would admit this profile — this is the
+        // runtime check that catches what the name-only check cannot.
+        _store.Write(_metadataKey, "svc_shared_synthetic_login", "synthetic-password-1");
+        _store.Write(_testKey, "svc_shared_synthetic_login", "synthetic-password-2");
+        var profile = ProfileWithBothKeys(_metadataKey, _testKey);
+
+        var ex = await Assert.ThrowsAsync<ExecutionCredentialPrincipalNotIndependentException>(
+            () => _factory.OpenAsync(profile, connectTimeoutSeconds: 1, CancellationToken.None));
+
+        Assert.Contains("Dev", ex.Message);
+    }
+
+    [Fact]
+    public async Task OpenAsync_ExecutionAndMetadataKeysResolveToDifferentSqlLogins_DoesNotThrowPrincipalIndependenceException()
+    {
+        _store.Write(_metadataKey, "svc_metadata_synthetic_login", "synthetic-password-1");
+        _store.Write(_testKey, "svc_execution_synthetic_login", "synthetic-password-2");
+        var profile = ProfileWithBothKeys(_metadataKey, _testKey);
+
+        // The independence check passes; the attempt then proceeds to a real (synthetic,
+        // unreachable) connection open and fails for an unrelated reason — asserting it is NOT
+        // the principal-independence exception is sufficient here, since actually opening a
+        // connection against a real SQL Server is out of scope for this fail-closed-checks-only
+        // test class (see docs/LIMITATIONS.md "SQL execution testing boundary").
+        var ex = await Record.ExceptionAsync(
+            () => _factory.OpenAsync(profile, connectTimeoutSeconds: 1, CancellationToken.None));
+
+        Assert.NotNull(ex);
+        Assert.IsNotType<ExecutionCredentialPrincipalNotIndependentException>(ex);
+    }
+
+    public void Dispose()
+    {
+        _store.Delete(_testKey);
+        _store.Delete(_metadataKey);
+    }
 }

@@ -43,6 +43,15 @@ public sealed record ScriptExecutionRun(ExecutionOutcome Outcome, IReadOnlyList<
 /// written; if it does not, a failure partway through leaves exactly whatever partial effects
 /// the already-completed batches had — this class never assumes a script can be safely wrapped
 /// or rolled back as a unit.
+///
+/// <b>Multiple result sets per batch.</b> Up to <see cref="ExecutionLimits.MaxResultSets"/>
+/// result sets per batch are sampled with actual row data (each individually bounded by
+/// <see cref="ExecutionLimits.MaxResultRows"/>/<see cref="ExecutionLimits.MaxCellLength"/>) —
+/// every result set is still fully consumed regardless of this limit, so later batches and the
+/// final <c>RowsAffected</c> count remain accurate even when a batch produces more sets than
+/// <c>MaxResultSets</c> allows capturing. <see cref="BatchExecutionResult.ResultSetCount"/>
+/// always reports the TRUE number of result sets the batch produced, even when some were not
+/// captured.
 /// </summary>
 public sealed class SqlScriptExecutor : ISqlScriptExecutor
 {
@@ -89,18 +98,19 @@ public sealed class SqlScriptExecutor : ISqlScriptExecutor
         command.CommandText = batchSql;
         command.CommandTimeout = limits.CommandTimeoutSeconds;
 
-        var columnNames = new List<string>();
-        var sampleRows = new List<IReadOnlyList<string?>>();
+        var resultSets = new List<ResultSetSample>();
         var resultSetCount = 0;
-        var truncated = false;
+        var anySetOmitted = false;
 
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
             do
             {
                 resultSetCount++;
-                var isFirstSet = resultSetCount == 1;
-                if (isFirstSet)
+                var withinCapturedSetLimit = resultSetCount <= limits.MaxResultSets;
+
+                var columnNames = new List<string>();
+                if (withinCapturedSetLimit)
                 {
                     for (var c = 0; c < reader.FieldCount; c++)
                     {
@@ -108,11 +118,13 @@ public sealed class SqlScriptExecutor : ISqlScriptExecutor
                     }
                 }
 
+                var sampleRows = new List<IReadOnlyList<string?>>();
+                var setTruncated = false;
                 var rowIndexInSet = 0;
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
                     rowIndexInSet++;
-                    if (isFirstSet && rowIndexInSet <= limits.MaxResultRows)
+                    if (withinCapturedSetLimit && rowIndexInSet <= limits.MaxResultRows)
                     {
                         var row = new string?[reader.FieldCount];
                         for (var c = 0; c < reader.FieldCount; c++)
@@ -122,26 +134,30 @@ public sealed class SqlScriptExecutor : ISqlScriptExecutor
 
                         sampleRows.Add(row);
                     }
-                    else if (isFirstSet)
+                    else if (withinCapturedSetLimit)
                     {
-                        truncated = true;
+                        setTruncated = true;
                     }
                 }
 
-                if (resultSetCount > limits.MaxResultSets)
+                if (withinCapturedSetLimit)
                 {
-                    truncated = true;
+                    resultSets.Add(new ResultSetSample(columnNames, sampleRows, setTruncated));
+                }
+                else
+                {
+                    anySetOmitted = true;
                 }
             }
             while (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false));
 
             var rowsAffected = reader.RecordsAffected;
+            var truncated = anySetOmitted || resultSets.Any(s => s.Truncated);
             return new BatchExecutionResult(
                 index,
                 rowsAffected >= 0 ? rowsAffected : null,
                 resultSetCount,
-                columnNames,
-                sampleRows,
+                resultSets,
                 truncated,
                 TimeSpan.Zero, // overwritten by the caller with the real elapsed time
                 Succeeded: true);
@@ -160,7 +176,7 @@ public sealed class SqlScriptExecutor : ISqlScriptExecutor
     }
 
     private static BatchExecutionResult FailedBatch(int index, TimeSpan duration)
-        => new(index, null, 0, [], [], false, duration, Succeeded: false);
+        => new(index, null, 0, [], false, duration, Succeeded: false);
 
     /// <summary>
     /// Mirrors the sanitization every other tool in this project already applies to a

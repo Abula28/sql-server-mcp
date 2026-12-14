@@ -57,9 +57,15 @@ who that human is — never describe either as authenticating or authorizing an
 approver's/operator's identity (see `docs/SECURITY.md` "Approval utility identity and
 authorization boundary" / "Execution authorization boundary"). Execution additionally requires
 its own, independently provisioned SQL credential (`ExecutionCredentialKey`, never equal to
-the metadata `CredentialKey`, never Integrated Auth) — `EnvironmentRegistry`/
-`ExecutionConnectionFactory` must keep failing closed if that independence is ever violated or
-unconfigured; do not weaken either check. Expiry is applied unconditionally inside
+the metadata `CredentialKey`, never Integrated Auth) — `EnvironmentRegistry` checks the
+configured key NAMES differ at startup, and `ExecutionConnectionFactory` additionally re-checks
+the actual resolved SQL login usernames differ immediately before every connection
+(`ExecutionCredentialPrincipalNotIndependentException`); both must keep failing closed if
+independence is ever violated or unconfigured — do not weaken either check. Neither check (nor
+anything else in this project) can prove the two logins are scoped to different permissions in
+SQL Server itself, or that the two processes run under different Windows accounts — Windows
+Credential Manager is scoped per Windows user, not per application — those remain DBA/deployment
+prerequisites documented in `docs/SECURITY.md`, never something code alone can guarantee. Expiry is applied unconditionally inside
 `FileChangeProposalStore.LoadAsync` on every call, not only from reads — any new code path
 touching a proposal must go through `LoadAsync`/`MutateAsync`, never read the file by another
 means. `ProposalTransitions` encodes several tested invariants: `Draft`/`PendingReview`/

@@ -11,5 +11,6 @@
     <Project Path="tests/SqlServer.Mcp.Core.Tests/SqlServer.Mcp.Core.Tests.csproj" />
     <Project Path="tests/SqlServer.Mcp.Infrastructure.Tests/SqlServer.Mcp.Infrastructure.Tests.csproj" />
     <Project Path="tests/SqlServer.Mcp.Tests/SqlServer.Mcp.Tests.csproj" />
+    <Project Path="tests/SqlServer.Mcp.Execution.IntegrationTests/SqlServer.Mcp.Execution.IntegrationTests.csproj" />
   </Folder>
 </Solution>

@@ -215,14 +215,35 @@ convenience that skips human review:
 
 ## Authorized SQL script execution (`SqlServer.Mcp.Execution`)
 
-- **No real SQL Server integration testing.** As documented in `docs/SECURITY.md` "SQL
-  execution testing boundary," `SqlScriptExecutor`'s actual ADO.NET interaction is not covered
-  by this project's automated test suite — only the orchestration logic around it (claiming,
-  state transitions, audit) and the pure `SqlBatchSplitter` text-processing logic are. This is
-  consistent with this repository's standing constraint that no live SQL Server exists in CI or
-  local development, but it means the real connection-open/batch-execution path has only been
-  verified by direct code review, not by an automated regression test, at the time of this
-  writing.
+- **SQL Server integration testing requires Docker.** `tests/SqlServer.Mcp.Execution.IntegrationTests`
+  exercises `SqlScriptExecutor`'s actual ADO.NET interaction — SELECT/multiple result sets,
+  INSERT/UPDATE/DELETE, CREATE/ALTER, stored procedures, multi-statement scripts, `GO`-separated
+  batches, explicit transaction commit/rollback, SQL errors, partial execution, timeouts,
+  cancellation, server-side connection interruption, and the full claim→execute→record lifecycle
+  (duplicate-execution prevention, accurate status reporting) — against a REAL, disposable SQL
+  Server started via Testcontainers (`Testcontainers.MsSql`), never a company database or real
+  credential. This is a SEPARATE assembly from the fast, Docker-free unit test projects
+  (`SqlServer.Mcp.Infrastructure.Tests`, which still covers only the orchestration logic and the
+  pure `SqlBatchSplitter` text-processing logic without a real connection).
+
+  **This assembly requires a working Docker (or compatible OCI container runtime) daemon
+  reachable by the Testcontainers library.** Every test is a `[SkippableFact]` gated by
+  `SqlServerContainerFixture`, which attempts to start the container once per test run and, if
+  that fails for ANY reason (Docker not installed, daemon not running, no permission to the
+  Docker socket, no network access to pull the image), marks every test in the assembly
+  Skipped — never a false Passed, and never a Failed that looks like a product defect. **In this
+  project's own development/CI environment at the time of this writing, Docker is not
+  installed, so this assembly's 18 tests report Skipped, not Passed** — this is an environment
+  limitation of where the code was written, not a claim that the scenarios above have been
+  verified end-to-end. To actually run them:
+
+  1. Install Docker Desktop (Windows/Mac) or the Docker Engine (Linux), and confirm
+     `docker info` succeeds.
+  2. From the repository root, run `dotnet test tests/SqlServer.Mcp.Execution.IntegrationTests`.
+  3. The first run pulls `mcr.microsoft.com/mssql/server:2022-latest` (several hundred MB);
+     subsequent runs reuse the cached image. Each test run starts and tears down its own
+     container — nothing persists between runs, and nothing here ever touches a company
+     database or a real credential.
 - **`GO` repeat-count batches (`GO 3`) are not supported.** `SqlBatchSplitter` only recognizes a
   bare `GO` line as a separator; the sqlcmd repeat-count form is passed through as literal SQL
   text, which SQL Server then rejects as a syntax error. A script relying on this feature will
@@ -245,21 +266,50 @@ convenience that skips human review:
   cell, which may occasionally cut a value at an unhelpful boundary (e.g. mid-multi-byte
   character in the rendered string). `ResultDataTruncated` on the affected batch always reports
   when this happened; it is never silent.
-- **Only the first result set per batch is sampled with actual row data.** Subsequent result
-  sets within the same batch are still fully consumed (so later batches and the final
-  `RowsAffected` count remain accurate) but their row contents are not captured — only
-  `ResultSetCount` reflects that they existed.
-- **The database-target validation is a name match, not a connection-level guarantee.**
-  `SqlServer.Mcp.Execution` refuses to execute when a proposal's declared `DatabaseName` string
-  does not match the environment's configured `DatabaseName`, but this is a textual comparison
-  against configuration, not a live check against what the opened connection actually reports —
-  consistent with how this project has never treated `ApplicationIntent=ReadOnly` or similar
-  connection-string hints as enforced guarantees either (see "Defense in depth" in
-  `docs/SECURITY.md`). The primary boundary remains database-level permissions and the registry
-  allowlist, not this name comparison alone.
+- **Up to `MaxExecutionResultSets` result sets per batch are sampled with actual row data.**
+  Any result sets beyond that configured limit (default 5) are still fully consumed (so later
+  batches and the final `RowsAffected` count remain accurate) but their row contents are not
+  captured — `BatchExecutionResult.ResultSetCount` always reports the true total, while
+  `ResultSets.Count` reports how many were actually captured, and `ResultDataTruncated` is set
+  whenever the two differ (or any captured set's own row count exceeded `MaxExecutionResultRows`).
+- **Database target validation is application-level only.** `SqlServer.Mcp.Execution` checks,
+  before claiming anything, that a proposal's declared `DatabaseName` string matches the
+  environment's configured `DatabaseName`; after opening the connection it additionally runs
+  `SELECT DB_NAME()` and refuses to execute (recording the claimed proposal `Failed`, with
+  nothing from the script run) if the live connection reports a different database than
+  configured. Both checks only ever compare database NAMES this application already trusts
+  (proposal content and its own configuration) against what SQL Server itself reports for the
+  *current connection* — neither check, nor anything else in this project, inspects or restricts
+  what the script itself does once it is running. **A script executed against the correct
+  `InitialCatalog` can still read or write a different database** via a three-part name
+  (`OtherDb.dbo.Table`), `OPENQUERY`/`OPENROWSET`, or a linked server, and can still reach other
+  servers entirely via a linked server definition that already exists on the target instance —
+  none of that is observable or preventable from the client side these checks run on. **The only
+  real boundary against either is SQL Server's own permission grants on the execution login**
+  (scoped by a DBA via `scripts/dba-execution-setup-template.sql` — e.g. not granting
+  cross-database ownership chaining, `ALTER ANY LINKED SERVER`, or access to linked server
+  definitions the login shouldn't use) — this project's own name/live-connection checks are a
+  useful early refusal for configuration drift and proposer mistakes, never a substitute for
+  database-enforced permissions, and must never be described as providing isolation by
+  themselves.
 - **Execution authorization relies on credential separation your organization must actually
   provision correctly.** `EnvironmentRegistry` enforces that `ExecutionCredentialKey` differs
-  from `CredentialKey` when both are configured, but it cannot verify that the underlying SQL
-  login behind `ExecutionCredentialKey` is actually scoped to appropriate, reviewed permissions
-  — that review is a DBA responsibility this project cannot automate or verify, exactly like
+  from `CredentialKey` (a key-NAME comparison) when both are configured, and
+  `ExecutionConnectionFactory` additionally re-verifies that the two keys resolve to different
+  SQL login USERNAMES immediately before every connection — but only when the metadata path
+  itself uses a SQL login; there is nothing to compare against when the metadata path uses
+  Windows Integrated Authentication instead. Neither check, nor anything else in this project,
+  can verify that the underlying SQL login behind `ExecutionCredentialKey` is actually scoped to
+  appropriate, reviewed permissions, or that it differs in practice from the metadata login's
+  permissions even when the two login NAMES differ — that review is a DBA responsibility this
+  project cannot automate or verify, exactly like
   `scripts/dba-setup-template.sql` already requires for the metadata-only principal.
+- **Credential separation only means something if the two processes run under different
+  Windows accounts.** Windows Credential Manager scopes every entry to the Windows account that
+  wrote it, not to a specific application — the key name (`SqlServer.Mcp:<key>`) is just a
+  label within that account's own store. If the MCP server and `SqlServer.Mcp.Execution` run
+  under the same Windows account, that account can read both credentials regardless of key
+  names or resolved usernames, which makes the checks above necessary but not sufficient.
+  Provisioning the execution credential under a Windows account genuinely distinct from the one
+  running the MCP host is a deployment decision this project cannot make or enforce for you —
+  see `docs/SECURITY.md` "Execution authorization boundary" for the full discussion.

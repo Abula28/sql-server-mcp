@@ -1,3 +1,4 @@
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
 using SqlServer.Mcp.Core;
@@ -219,7 +220,14 @@ static void PrintProposal(ScriptProposal proposal, IReadOnlyList<ChangeAuditEven
 
         foreach (var batch in execution.BatchResults)
         {
-            Console.WriteLine($"  Batch {batch.BatchIndex}: succeeded={batch.Succeeded}, rowsAffected={batch.RowsAffected?.ToString() ?? "n/a"}, resultSets={batch.ResultSetCount}, sampledRows={batch.SampleRows.Count}, truncated={batch.ResultDataTruncated}, duration={batch.Duration}");
+            var capturedSets = batch.ResultSets.Count;
+            var sampledRows = batch.ResultSets.Sum(s => s.SampleRows.Count);
+            Console.WriteLine($"  Batch {batch.BatchIndex}: succeeded={batch.Succeeded}, rowsAffected={batch.RowsAffected?.ToString() ?? "n/a"}, resultSets={batch.ResultSetCount} ({capturedSets} captured), sampledRows={sampledRows}, truncated={batch.ResultDataTruncated}, duration={batch.Duration}");
+            for (var i = 0; i < batch.ResultSets.Count; i++)
+            {
+                var set = batch.ResultSets[i];
+                Console.WriteLine($"    Result set {i}: columns=[{string.Join(", ", set.ColumnNames)}], rows={set.SampleRows.Count}, truncated={set.Truncated}");
+            }
         }
 
         Console.WriteLine();
@@ -312,17 +320,61 @@ static async Task ExecuteAsync(
 
     using var durationLimit = new CancellationTokenSource(TimeSpan.FromSeconds(serverOptions.MaxExecutionDurationSeconds));
 
-    Console.WriteLine("Connecting with the dedicated execution credential...");
-    await using var connection = await connectionFactory.OpenAsync(profile, serverOptions.ConnectTimeoutSeconds, durationLimit.Token);
-
-    Console.WriteLine("Executing...");
-    var run = await scriptExecutor.ExecuteAsync(connection, claimed.Script, limits, durationLimit.Token);
-
-    var updated = await store.RecordExecutionOutcomeAsync(id.Value, environment.Value, run.Outcome, run.BatchResults, run.SanitizedError, CancellationToken.None);
-    Console.WriteLine($"Execution finished. Outcome: {run.Outcome}. Proposal status is now '{updated.Status}'.");
-    if (run.Outcome == ExecutionOutcome.Unknown)
+    // From this point on, the proposal is already claimed and in status 'Executing' — that
+    // state deliberately cannot expire (see ProposalTransitions), so any exception that escapes
+    // this method uncaught would otherwise crash the whole utility and leave the proposal stuck,
+    // recoverable only via option 4's manual resolution. A connection that never successfully
+    // opens means, with certainty, that zero statements ever ran — unlike an interruption DURING
+    // execution (which SqlScriptExecutor itself correctly classifies as Unknown), there is no
+    // ambiguity here, so this is recorded as a confident Failed rather than left to crash or to
+    // require a human to guess.
+    SqlConnection connection;
+    try
     {
-        Console.WriteLine("The outcome is UNKNOWN — verify directly against the target database and use option 4 to record what you find.");
+        Console.WriteLine("Connecting with the dedicated execution credential...");
+        connection = await connectionFactory.OpenAsync(profile, serverOptions.ConnectTimeoutSeconds, durationLimit.Token);
+    }
+    catch (Exception ex) when (ex is SqlException or InvalidOperationException or IOException or OperationCanceledException or TimeoutException)
+    {
+        var connectError = "Failed to open a connection with the dedicated execution credential before any script content could run.";
+        Console.WriteLine($"REFUSING TO EXECUTE: {connectError} ({ex.GetType().Name})");
+        var abortedProposal = await store.RecordExecutionOutcomeAsync(id.Value, environment.Value, ExecutionOutcome.Failed, [], connectError, CancellationToken.None);
+        Console.WriteLine($"Proposal status is now '{abortedProposal.Status}'.");
+        return;
+    }
+
+    await using (connection)
+    {
+        // The configuration-level checks above (registry lookup, DatabaseName string comparison)
+        // happen BEFORE any connection exists — they can only ever be as accurate as this
+        // utility's own appsettings.json. Re-verify against what the connection the server
+        // actually opened reports, immediately after opening it and before any script content
+        // runs. This catches configuration/server drift the name-only check cannot see (e.g. the
+        // execution login's own default database differs from InitialCatalog, a connection
+        // redirect, or a stale registry entry) — it does NOT, and cannot, catch a script that
+        // reaches into a different database via a three-part name or a linked server once it is
+        // already running; see docs/LIMITATIONS.md "Database target validation is
+        // application-level only" for that residual risk, which only SQL Server's own permission
+        // grants on the execution login can actually close.
+        var liveDatabaseName = await GetLiveDatabaseNameAsync(connection, durationLimit.Token);
+        if (!string.Equals(liveDatabaseName, profile.DatabaseName, StringComparison.OrdinalIgnoreCase))
+        {
+            var mismatchError = $"Live connection reported database '{liveDatabaseName}', but environment '{environment}' is configured to point at '{profile.DatabaseName}'. Execution aborted before any script content ran.";
+            Console.WriteLine($"REFUSING TO EXECUTE: {mismatchError}");
+            var abortedProposal = await store.RecordExecutionOutcomeAsync(id.Value, environment.Value, ExecutionOutcome.Failed, [], mismatchError, CancellationToken.None);
+            Console.WriteLine($"Proposal status is now '{abortedProposal.Status}'.");
+            return;
+        }
+
+        Console.WriteLine("Executing...");
+        var run = await scriptExecutor.ExecuteAsync(connection, claimed.Script, limits, durationLimit.Token);
+
+        var updated = await store.RecordExecutionOutcomeAsync(id.Value, environment.Value, run.Outcome, run.BatchResults, run.SanitizedError, CancellationToken.None);
+        Console.WriteLine($"Execution finished. Outcome: {run.Outcome}. Proposal status is now '{updated.Status}'.");
+        if (run.Outcome == ExecutionOutcome.Unknown)
+        {
+            Console.WriteLine("The outcome is UNKNOWN — verify directly against the target database and use option 4 to record what you find.");
+        }
     }
 }
 
@@ -374,3 +426,11 @@ static async Task ResolveAsync(FileChangeProposalStore store)
 }
 
 static string Truncate(string s) => s.Length <= 60 ? s : s[..57] + "...";
+
+static async Task<string?> GetLiveDatabaseNameAsync(SqlConnection connection, CancellationToken cancellationToken)
+{
+    await using var command = connection.CreateCommand();
+    command.CommandText = "SELECT DB_NAME();";
+    var result = await command.ExecuteScalarAsync(cancellationToken);
+    return result as string;
+}

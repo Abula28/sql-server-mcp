@@ -443,7 +443,22 @@ the metadata path's `CredentialKey`, used only by `ExecutionConnectionFactory`
 
 - `EnvironmentRegistry` **refuses to start** (`ExecutionCredentialNotIndependentException`) if
   an environment's `ExecutionCredentialKey` is configured identical to its `CredentialKey` —
-  checked and enforced at startup, not merely documented as a best practice.
+  checked and enforced at startup, not merely documented as a best practice. **This check only
+  compares the two configured KEY NAMES as strings.** It cannot see what is actually stored
+  under either key, so it alone does not prove the two keys hold different SQL logins — see the
+  next bullet and "What this still does NOT solve" below for what closes (and what remains open
+  in) that gap.
+- `ExecutionConnectionFactory` **additionally re-verifies the actual resolved principal**, not
+  just the key name, immediately before every connection attempt: when the metadata path itself
+  uses a SQL login (`CredentialKey` configured, not Integrated Auth), it reads both the
+  metadata and execution credentials from Windows Credential Manager and throws
+  `ExecutionCredentialPrincipalNotIndependentException` if their `UserName` values match — this
+  catches an administrator having provisioned two differently named keys with the identical
+  login underneath, which the key-name check above cannot see. **This comparison is only
+  possible when the metadata path uses a SQL login.** When the metadata path uses Windows
+  Integrated Authentication instead, there is no SQL login in Credential Manager for the
+  metadata side to compare against, so this check cannot run either way in that configuration —
+  documented, not silently assumed safe.
 - `ExecutionConnectionFactory` **always** requires `ExecutionCredentialKey` to be set and
   provisioned — there is no Windows Integrated Authentication fallback for execution, unlike
   the metadata path. Integrated Auth here would mean "whichever Windows account this process
@@ -461,11 +476,21 @@ the metadata path's `CredentialKey`, used only by `ExecutionConnectionFactory`
   no tool argument, and no code path by which the MCP server process could grant itself
   execution capability. `ToolInventoryTests.NoToolTypeClass_DependsOnTheExecutionLifecycleRecorder`
   enforces this structurally.
-- **Database target independence.** `SqlServer.Mcp.Execution` validates, before claiming
+- **Database target validation.** `SqlServer.Mcp.Execution` validates, before claiming
   anything, that the proposal's declared `DatabaseName` matches the environment's own
   configured `DatabaseName` from `EnvironmentRegistry` — refusing to claim or execute on a
   mismatch. The connection itself is always built from the registry's `ServerName`/
-  `DatabaseName`, never from proposal content, exactly like the metadata path.
+  `DatabaseName`, never from proposal content, exactly like the metadata path. After the
+  connection opens, it additionally runs `SELECT DB_NAME()` and refuses to run the script
+  (recording the claimed proposal `Failed`) if the live connection does not report the expected
+  database — catching configuration/server drift the name-only comparison cannot see. **Both
+  checks compare database NAMES only; neither is a database-enforced permission boundary.**
+  Once the script is executing, nothing in this project observes or restricts cross-database
+  references (`OtherDb.dbo.Table`), `OPENQUERY`/`OPENROWSET`, or linked-server access the script
+  text might contain — comparing names never guarantees isolation by itself. The only control
+  that actually enforces isolation is what a DBA grants (or withholds) on the execution SQL
+  login itself; see `docs/LIMITATIONS.md` "Database target validation is application-level
+  only" for the full discussion of this residual risk.
 
 **What this still does NOT solve — read this before treating execution as "safe enough":**
 exactly as with `SqlServer.Mcp.Approval`, `SqlServer.Mcp.Execution` does not authenticate *who*
@@ -482,6 +507,33 @@ weaker in-project substitute dressed up as equivalent. This project will never i
 "simpler" execution path that skips the separate-credential requirement to make adoption
 easier — that would be exactly the "weaker mechanism" this document's own design principle
 rejects.
+
+**Credential independence depends on operating-system and DBA prerequisites this project
+cannot enforce in code — set these up BEFORE relying on `ExecutionCredentialKey` for anything:**
+
+- **Two genuinely distinct SQL Server logins.** A human DBA must provision the metadata login
+  and the execution login as two separate `CREATE LOGIN` principals (see
+  `scripts/dba-setup-template.sql` and `scripts/dba-execution-setup-template.sql`), each scoped
+  to only the permissions its own path needs. The code-level checks above catch the SAME key
+  name, and (when the metadata path uses a SQL login) the SAME resolved login name — but neither
+  check, nor anything else in this project, can verify that two differently named SQL logins
+  are scoped to meaningfully different permissions in SQL Server itself. A DBA who creates two
+  logins and grants both `db_owner` has satisfied every check this project runs while providing
+  no real isolation whatsoever.
+- **Windows Credential Manager is scoped per-Windows-user, not per-application.** Both
+  `CredReadW`/`CredWriteW` calls in `WindowsCredentialStore` operate on whatever Windows account
+  the calling process runs under — there is no OS-level ACL that restricts the metadata
+  credential to "the MCP host" and the execution credential to "the Execution utility"
+  specifically. **If the MCP server and `SqlServer.Mcp.Execution` run under the same Windows
+  account** (a very plausible single-developer or single-service-account deployment), that
+  Windows account can read BOTH credentials regardless of what the key names or usernames are —
+  key-name and principal-name separation only matter at all if the two processes also run under
+  **different, separately-scoped Windows accounts** (or at minimum, if whoever can launch
+  `SqlServer.Mcp.Execution` is a meaningfully different population of humans than whoever can
+  reach MCP tool calls). Provisioning the execution credential under a dedicated Windows service
+  account distinct from the one running the MCP host is a deployment decision outside this
+  project's control, and is a precondition for the credential-independence claims above to mean
+  anything in practice.
 
 **Never treat a confirmation string or an unkeyed SHA-256 checksum as proof of human
 identity.** Retyping the checksum (required by both `SqlServer.Mcp.Approval` and
@@ -523,11 +575,14 @@ type — the same `SqlCommand.ExecuteReaderAsync`/`IDataReader` code path handle
 ## Results and resource limits
 
 Every batch's outcome is captured as a `BatchExecutionResult`: rows affected (from
-`SqlDataReader.RecordsAffected`, generic across statement types), the first result set's column
-names and a bounded sample of its rows (stringified, length-capped per cell), a truncation
+`SqlDataReader.RecordsAffected`, generic across statement types), up to `MaxExecutionResultSets`
+result sets' column names and a bounded sample of their rows (stringified, length-capped per
+cell via `MaxExecutionCellLength`, each set capped at `MaxExecutionResultRows`), a truncation
 flag, and duration. Limits are configured server-wide in `SqlServer.Mcp.Execution`'s own
-`appsettings.json`: `MaxExecutionResultSets`, `MaxExecutionResultRows`, `MaxExecutionCellLength`.
-Exceeding any of them sets `ResultDataTruncated: true` on the affected batch rather than
+`appsettings.json`. A batch producing more result sets than `MaxExecutionResultSets` still
+reports the true total in `ResultSetCount` and still fully consumes every set (so later batches
+and `RowsAffected` remain accurate) — only the EXCESS sets' row data goes uncaptured. Exceeding
+any of the three limits sets `ResultDataTruncated: true` on the affected batch rather than
 silently dropping data with no indication it was capped — consistent with this project's
 existing "report incompleteness, never hide it" pattern (see "Listing observability" above).
 
@@ -537,6 +592,18 @@ like returned object definitions are already flagged elsewhere in this document 
 proprietary — the same case-by-case sensitivity judgment applies. `SanitizedError` on an
 `ExecutionRecord` is built the same way every other sanitized SQL error in this project is (a
 category/number/state shape, never the raw exception message or connection string).
+
+**Connection failures after claiming fail closed to a recorded outcome, never a crash.** Once
+`SqlServer.Mcp.Execution` claims a proposal and records it `Executing`, that status deliberately
+cannot expire (see "Change proposal lifecycle" below) — the only way out is a recorded outcome
+or a human's manual resolution. If opening the connection with the dedicated execution
+credential itself fails (unreachable server, authentication failure, timeout) before any script
+content ever ran, `Program.cs`'s `ExecuteAsync` catches that failure and records the proposal
+`Failed` with a sanitized message, rather than letting the exception escape and crash the
+utility with the proposal stuck in `Executing` indefinitely. This is a confident `Failed`, not
+`Unknown` — unlike an interruption *during* execution (where `SqlScriptExecutor` correctly
+classifies ambiguity as `Unknown`, since some statement might already be in flight), a
+connection that never opens means nothing in the script could possibly have run.
 
 ## Auditability for execution
 
@@ -558,17 +625,25 @@ confirming that separately, never run automatically by anything in this project.
 
 ## SQL execution testing boundary
 
-This phase's automated test suite covers the security-critical orchestration logic — claiming,
-duplicate-claim prevention, authorization re-verification, the full state machine, manual
-resolution, and audit trail — entirely through `FileChangeProposalStore`'s
-`IExecutionLifecycleRecorder` implementation, fed synthetic `BatchExecutionResult` values
-directly, with no real SQL Server involved. `SqlBatchSplitter` (pure text processing) is also
-directly unit tested. **`SqlScriptExecutor`'s actual ADO.NET interaction — opening a real
-`SqlConnection` and running real batches against a real SQL Server — is NOT covered by this
-project's automated test suite**, consistent with this repository's standing constraint that no
-live SQL Server exists in CI or local development (see `CLAUDE.md`). Validating that path
-requires a real, disposable, non-company SQL Server instance and is a manual/future integration
-testing task, not something claimed as verified here.
+Two distinct kinds of automated coverage exist for execution, deliberately kept in separate
+test assemblies:
+
+- **`tests/SqlServer.Mcp.Infrastructure.Tests` (unit tests, no Docker required, always run).**
+  Covers the security-critical orchestration logic — claiming, duplicate-claim prevention,
+  authorization re-verification, the full state machine, manual resolution, and audit trail —
+  entirely through `FileChangeProposalStore`'s `IExecutionLifecycleRecorder` implementation, fed
+  synthetic `BatchExecutionResult` values directly, with no real SQL Server involved.
+  `SqlBatchSplitter` (pure text processing) and `ExecutionConnectionFactory`'s fail-closed
+  configuration checks are also directly unit tested here.
+- **`tests/SqlServer.Mcp.Execution.IntegrationTests` (real SQL Server, requires Docker).**
+  Covers `SqlScriptExecutor`'s actual ADO.NET interaction — opening a real `SqlConnection` and
+  running real batches, including multiple result sets, DDL, stored procedures,
+  `GO`-separated batches, explicit transactions, SQL errors, partial execution, timeouts,
+  cancellation, and server-side connection interruption — against a real, disposable SQL Server
+  started via Testcontainers, never a company database. **This assembly requires Docker; if it
+  is unavailable, every test in it reports Skipped, not Passed** — see `docs/LIMITATIONS.md`
+  "SQL Server integration testing requires Docker" for exactly what this means in this
+  repository's own development environment and how to run the suite somewhere Docker exists.
 
 ## Configurable TLS settings — secure by default, explicit to change
 
